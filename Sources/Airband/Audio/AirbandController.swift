@@ -1,0 +1,1027 @@
+import AppKit
+import AVFoundation
+import CoreAudio
+import CoreGraphics
+import Foundation
+import ServiceManagement
+
+enum AirbandModeState: Equatable {
+    case off
+    case noSupportedDevice
+    case enabling
+    /// Turned off; btfo=0 and the wait for 'tacl' haven't finished yet.
+    case disabling
+    case activeHighStereo
+    case activeLowOrDegraded(sampleRate: Double)
+    case pendingMicReset
+    /// Output is playing; btfo=1 now would land in 24 kHz Low Stereo, so wait for a pause.
+    case pendingAudioPause
+    case pausedForIdleOrLock(reason: String)
+
+    var badgeText: String {
+        switch self {
+        case .off: return "Off"
+        case .noSupportedDevice: return "No AirPods"
+        case .enabling: return "Switching…"
+        case .disabling: return "Turning Off…"
+        case .activeHighStereo: return "48 kHz High Stereo"
+        case .activeLowOrDegraded(let rate):
+            if rate > 0 && rate <= 16_000 {
+                return "Mono (HID/Legacy)"
+            } else if rate > 0 {
+                return "\(Int((rate / 1000.0).rounded())) kHz Stereo"
+            }
+            return "Active"
+        case .pendingMicReset: return "Pending Mic Idle"
+        case .pendingAudioPause: return "Pause audio for 48 kHz"
+        case .pausedForIdleOrLock(let reason): return "Paused (\(reason))"
+        }
+    }
+
+    /// CoreAudio/Bluetooth is mid-switch; the menu shows a spinner.
+    var isTransitioning: Bool {
+        switch self {
+        case .enabling, .disabling: return true
+        default: return false
+        }
+    }
+
+    var isActivelyEngaged: Bool {
+        switch self {
+        case .enabling, .activeHighStereo, .activeLowOrDegraded:
+            return true
+        case .off, .disabling, .noSupportedDevice, .pendingMicReset, .pendingAudioPause, .pausedForIdleOrLock:
+            return false
+        }
+    }
+}
+
+enum IdleTimeoutOption: Int, CaseIterable, Identifiable {
+    case never = 0
+    case fiveMinutes = 5
+    case tenMinutes = 10
+    case thirtyMinutes = 30
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .never: return "Never"
+        case .fiveMinutes: return "5 min"
+        case .tenMinutes: return "10 min"
+        case .thirtyMinutes: return "30 min"
+        }
+    }
+}
+
+@MainActor
+final class AirbandController: ObservableObject {
+    @Published private(set) var headsets: [BluetoothHeadsetDevice] = []
+    @Published private(set) var selectedHeadset: BluetoothHeadsetDevice?
+    @Published private(set) var state: AirbandModeState = .noSupportedDevice
+    @Published private(set) var isKeeperHolding: Bool = false
+    @Published private(set) var micAuthStatus: AVAuthorizationStatus
+    @Published private(set) var logEntries: [LogEntry] = []
+    @Published private(set) var launchAtLogin: Bool = false
+
+    @Published var isEnabled: Bool {
+        didSet {
+            defaults.set(isEnabled, forKey: Keys.isEnabled)
+            if isEnabled != oldValue {
+                handleToggleChanged()
+            }
+        }
+    }
+
+    @Published var prewarmMic: Bool {
+        didSet {
+            defaults.set(prewarmMic, forKey: Keys.prewarmMic)
+            if prewarmMic != oldValue {
+                handlePrewarmChanged()
+            }
+        }
+    }
+
+    @Published var autoEnableOnConnect: Bool {
+        didSet {
+            defaults.set(autoEnableOnConnect, forKey: Keys.autoEnableOnConnect)
+        }
+    }
+
+    /// Release High Stereo when the Mac goes to sleep (default on).
+    @Published var pauseOnSleep: Bool {
+        didSet {
+            defaults.set(pauseOnSleep, forKey: Keys.pauseOnSleep)
+            if pauseOnSleep != oldValue { recomputeState() }
+        }
+    }
+
+    /// Release High Stereo when the screen locks (default off, so locking
+    /// doesn't drop you out of High Stereo mid-call or mid-song).
+    @Published var pauseOnScreenLock: Bool {
+        didSet {
+            defaults.set(pauseOnScreenLock, forKey: Keys.pauseOnScreenLock)
+            if pauseOnScreenLock != oldValue { recomputeState() }
+        }
+    }
+
+    @Published var deferReleaseWhilePlaying: Bool {
+        didSet {
+            defaults.set(deferReleaseWhilePlaying, forKey: Keys.deferReleaseWhilePlaying)
+        }
+    }
+
+    @Published var idleTimeout: IdleTimeoutOption {
+        didSet {
+            defaults.set(idleTimeout.rawValue, forKey: Keys.idleTimeout)
+        }
+    }
+
+    @Published var showMenuBarBadge: Bool {
+        didSet {
+            defaults.set(showMenuBarBadge, forKey: Keys.showMenuBarBadge)
+        }
+    }
+
+    @Published var selectedOutputUID: String? {
+        didSet {
+            defaults.set(selectedOutputUID, forKey: Keys.selectedOutputUID)
+            refreshDevices()
+        }
+    }
+
+    private enum Keys {
+        static let isEnabled = "Airband.isEnabled"
+        static let prewarmMic = "Airband.prewarmMic"
+        static let autoEnableOnConnect = "Airband.autoEnableOnConnect"
+        static let pauseOnSleep = "Airband.pauseOnSleep"
+        static let pauseOnScreenLock = "Airband.pauseOnScreenLock"
+        static let deferReleaseWhilePlaying = "Airband.deferReleaseWhilePlaying"
+        static let idleTimeout = "Airband.idleTimeout"
+        static let showMenuBarBadge = "Airband.showMenuBarBadge"
+        static let selectedOutputUID = "Airband.selectedOutputUID"
+    }
+
+    private let defaults: UserDefaults
+    private let hardware: BluetoothAudioHardwareProviding
+    private let timing: HighStereoTimingConfig
+    private let micAuthorization: () -> AVAuthorizationStatus
+    private let volumeController: StereoHFPVolumeController
+    private let engine: HighStereoTransitionEngine
+    /// btfo writes and InputKeeper start/stop, serialized by `engine`.
+    private let hardwareQueue: DispatchQueue
+    /// Device scans and listener (re)registration; kept off `hardwareQueue` so a scan never waits behind a transition.
+    private let discoveryQueue = DispatchQueue(label: "codes.kaeden.airband.discovery", qos: .userInitiated)
+    private let listenerRegistry: DeviceListenerRegistry
+
+    // Transition bookkeeping (main actor). The engine owns the hardware truth on `hardwareQueue`.
+    private var opGeneration: UInt64 = 0
+    private var activeBtfoDeviceID: AudioDeviceID = 0
+    private var activeInputDeviceID: AudioDeviceID = 0
+    private var engageInFlight = false
+    private var releasesInFlight = 0
+    /// Waiting for another app's mic session to end ('tsco' -> 'tacl') before btfo=1.
+    private var pendingDeviceID: AudioDeviceID = 0
+    /// Waiting for output playback to stop before btfo=1.
+    private var pendingAudioPauseDeviceID: AudioDeviceID = 0
+    private var audioPauseRecheck: Task<Void, Never>?
+    /// InputKeeper was skipped because 'avcp' hadn't reached 'tsco'; start it once discovery sees 'tsco'.
+    private var keeperDeferredUntilSCO = false
+    private var lowStereoRecoveryUsed = false
+    private var lowStereoLoggedForGeneration: UInt64?
+
+    private var discoveryInFlight = false
+    private var discoveryPending = false
+
+    private var isScreenLocked = false
+    private var isSleeping = false
+    private var isIdlePaused = false
+
+    private var idleTimer: Timer?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+    private var lastKnownConnectedUIDs: Set<String> = []
+
+    /// - Parameter integratesWithSystem: Pass `false` in tests to skip sleep/lock observers,
+    ///   the idle timer and the Launch at Login query.
+    init(
+        hardware: BluetoothAudioHardwareProviding = CoreAudioBluetoothHardware.shared,
+        inputKeeper: InputKeeperControlling = InputKeeper(),
+        defaults: UserDefaults = .standard,
+        timing: HighStereoTimingConfig = .default,
+        volumeConfig: StereoHFPTransitionConfig = .default,
+        micAuthorization: @escaping () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .audio) },
+        integratesWithSystem: Bool = true
+    ) {
+        defaults.register(defaults: [
+            Keys.isEnabled: false,
+            Keys.prewarmMic: true,
+            Keys.autoEnableOnConnect: false,
+            Keys.pauseOnSleep: true,
+            Keys.pauseOnScreenLock: false,
+            Keys.deferReleaseWhilePlaying: true,
+            Keys.idleTimeout: IdleTimeoutOption.tenMinutes.rawValue,
+            Keys.showMenuBarBadge: false
+        ])
+
+        self.defaults = defaults
+        self.hardware = hardware
+        self.timing = timing
+        self.micAuthorization = micAuthorization
+        self.micAuthStatus = micAuthorization()
+
+        self.isEnabled = defaults.bool(forKey: Keys.isEnabled)
+        self.prewarmMic = defaults.bool(forKey: Keys.prewarmMic)
+        self.autoEnableOnConnect = defaults.bool(forKey: Keys.autoEnableOnConnect)
+        self.pauseOnSleep = defaults.bool(forKey: Keys.pauseOnSleep)
+        self.pauseOnScreenLock = defaults.bool(forKey: Keys.pauseOnScreenLock)
+        self.deferReleaseWhilePlaying = defaults.bool(forKey: Keys.deferReleaseWhilePlaying)
+        self.idleTimeout = IdleTimeoutOption(rawValue: defaults.integer(forKey: Keys.idleTimeout)) ?? .tenMinutes
+        self.showMenuBarBadge = defaults.bool(forKey: Keys.showMenuBarBadge)
+        self.selectedOutputUID = defaults.string(forKey: Keys.selectedOutputUID)
+
+        let hwQueue = Self.makeHardwareQueue()
+        self.hardwareQueue = hwQueue
+        let volume = StereoHFPVolumeController(hardware: hardware, config: volumeConfig)
+        self.volumeController = volume
+        self.engine = HighStereoTransitionEngine(
+            hardware: hardware,
+            keeper: inputKeeper,
+            volume: volume,
+            timing: timing,
+            queue: hwQueue
+        )
+        self.listenerRegistry = DeviceListenerRegistry(hardware: hardware, listenerQueue: Self.makeListenerQueue())
+
+        if integratesWithSystem {
+            self.launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
+
+        EventLog.shared.onChange = { [weak self] in
+            Task { @MainActor in
+                self?.logEntries = EventLog.shared.snapshot()
+            }
+        }
+
+        inputKeeper.onDeviceDied = { [weak self] deadID in
+            Task { @MainActor in
+                self?.handleInputDeviceDied(deadID)
+            }
+        }
+
+        listenerRegistry.onChange = { [weak self] in
+            Task { @MainActor in
+                self?.refreshDevices()
+            }
+        }
+        let registry = listenerRegistry
+        discoveryQueue.async {
+            registry.installSystemListeners()
+        }
+
+        if integratesWithSystem {
+            installLifecycleObservers()
+            startIdleTimer()
+        }
+
+        // The first scan's results engage automatically if Airband was left on.
+        refreshDevices()
+    }
+
+    /// Lightweight initializer for SwiftUI previews and snapshot rendering (no CoreAudio listeners).
+    init(
+        previewHeadset: BluetoothHeadsetDevice?,
+        previewState: AirbandModeState,
+        previewEnabled: Bool,
+        previewKeeperHolding: Bool
+    ) {
+        self.defaults = .standard
+        self.hardware = CoreAudioBluetoothHardware.shared
+        self.timing = .default
+        self.micAuthorization = { .authorized }
+        self.micAuthStatus = .authorized
+        self.isEnabled = previewEnabled
+        self.prewarmMic = true
+        self.autoEnableOnConnect = true
+        self.pauseOnSleep = true
+        self.pauseOnScreenLock = false
+        self.deferReleaseWhilePlaying = true
+        self.idleTimeout = .tenMinutes
+        self.showMenuBarBadge = false
+        self.selectedOutputUID = previewHeadset?.outputUID
+        let hwQueue = Self.makeHardwareQueue()
+        self.hardwareQueue = hwQueue
+        let volume = StereoHFPVolumeController(hardware: hardware)
+        self.volumeController = volume
+        self.engine = HighStereoTransitionEngine(
+            hardware: hardware,
+            keeper: InputKeeper(),
+            volume: volume,
+            timing: .default,
+            queue: hwQueue
+        )
+        self.listenerRegistry = DeviceListenerRegistry(hardware: hardware, listenerQueue: Self.makeListenerQueue())
+        self.launchAtLogin = true
+        self.headsets = previewHeadset.map { [$0] } ?? []
+        self.selectedHeadset = previewHeadset
+        self.state = previewState
+        self.isKeeperHolding = previewKeeperHolding
+    }
+
+    // MARK: - Public Actions
+
+    func requestMicrophonePermission() {
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+            Task { @MainActor in
+                guard let self else { return }
+                self.micAuthStatus = self.micAuthorization()
+                EventLog.shared.log("Microphone permission \(granted ? "granted" : "denied")")
+                if granted && self.isEnabled && self.prewarmMic && self.activeBtfoDeviceID != 0 && !self.engageInFlight {
+                    self.startKeeperForCurrentDevice()
+                }
+            }
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+            EventLog.shared.log("Launch at login \(launchAtLogin ? "enabled" : "disabled")")
+        } catch {
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+            EventLog.shared.log("Launch at login update failed: \(error.localizedDescription)")
+        }
+    }
+
+    func copyDiagnosticsLog() {
+        let dump = EventLog.shared.formattedDump()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(dump, forType: .string)
+    }
+
+    func clearDiagnosticsLog() {
+        EventLog.shared.clear()
+    }
+
+    /// Blocks until InputKeeper is stopped and btfo=0 is sent (after any queued transitions), so
+    /// AirPods aren't left in Stereo HFP when the app quits. Safe to call more than once.
+    func shutdownForTermination() {
+        EventLog.shared.log("App terminating; cleaning up Stereo HFP")
+        bumpGeneration()
+        cancelAudioPauseRecheck()
+        let inputID = activeInputDeviceID
+        activeBtfoDeviceID = 0
+        activeInputDeviceID = 0
+        engageInFlight = false
+        engine.shutdownSynchronously(inputID: inputID)
+        volumeController.reset()
+    }
+
+    // MARK: - Device Discovery
+
+    /// Schedules a device scan on `discoveryQueue` and publishes the result on the main actor.
+    /// Bursts collapse to at most one scan in flight plus one pending rescan.
+    func refreshDevices() {
+        if discoveryInFlight {
+            discoveryPending = true
+            return
+        }
+        discoveryInFlight = true
+
+        let hw = hardware
+        let registry = listenerRegistry
+        let preferredUID = selectedOutputUID
+        discoveryQueue.async { [weak self] in
+            let discovered = hw.discoverBluetoothHeadsets()
+            registry.observe(Self.resolveSelection(in: discovered, preferredUID: preferredUID))
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.finishDiscovery(discovered)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func resolveSelection(
+        in discovered: [BluetoothHeadsetDevice],
+        preferredUID: String?
+    ) -> BluetoothHeadsetDevice? {
+        if let uid = preferredUID, let matched = discovered.first(where: { $0.outputUID == uid }) {
+            return matched
+        }
+        return discovered.first
+    }
+
+    private func finishDiscovery(_ discovered: [BluetoothHeadsetDevice]) {
+        discoveryInFlight = false
+        applyDiscovery(discovered)
+        if discoveryPending {
+            discoveryPending = false
+            refreshDevices()
+        }
+    }
+
+    private func applyDiscovery(_ discovered: [BluetoothHeadsetDevice]) {
+        let currentUIDs = Set(discovered.map(\.outputUID))
+        let newlyConnected = currentUIDs.subtracting(lastKnownConnectedUIDs)
+        lastKnownConnectedUIDs = currentUIDs
+
+        headsets = discovered
+        selectedHeadset = Self.resolveSelection(in: discovered, preferredUID: selectedOutputUID)
+        micAuthStatus = micAuthorization()
+
+        // Clean up if our previously active btfo device disappeared
+        if activeBtfoDeviceID != 0 && !discovered.contains(where: { $0.outputDeviceID == activeBtfoDeviceID }) {
+            EventLog.shared.log("Active Stereo HFP device \(activeBtfoDeviceID) disconnected")
+            let goneID = activeBtfoDeviceID
+            bumpGeneration()
+            activeBtfoDeviceID = 0
+            activeInputDeviceID = 0
+            engageInFlight = false
+            isKeeperHolding = false
+            engine.forget(outputID: goneID)
+        }
+
+        // Auto-enable when supported AirPods connect
+        if autoEnableOnConnect && !isEnabled,
+           let headset = selectedHeadset,
+           headset.canUseStereoHFP,
+           newlyConnected.contains(headset.outputUID) {
+            EventLog.shared.log("Auto-enabling High Stereo for newly connected \(headset.name)")
+            isEnabled = true
+            return
+        }
+
+        guard isEnabled, !isPausedForSystemEvent,
+              let headset = selectedHeadset, headset.canUseStereoHFP
+        else {
+            recomputeState()
+            return
+        }
+        let outputID = headset.outputDeviceID
+
+        // Another app's mic session holds 'tsco'; btfo=1 waits until it drops back to A2DP ('tacl').
+        if pendingDeviceID == outputID {
+            if headset.isInA2DP {
+                EventLog.shared.log("Mic went idle (returned to A2DP); applying pending btfo=1 on \(headset.name)")
+                pendingDeviceID = 0
+                engage(headset: headset)
+            } else {
+                recomputeState()
+            }
+            return
+        }
+
+        // Output was playing; engage once DeviceIsRunningSomewhere reports it idle.
+        if pendingAudioPauseDeviceID == outputID {
+            if headset.isOutputRunning {
+                cancelAudioPauseRecheck()
+            } else {
+                scheduleAudioPauseRecheck()
+            }
+            recomputeState()
+            return
+        }
+
+        if activeBtfoDeviceID != outputID {
+            // Idle, or the user picked a different headset.
+            engage(headset: headset)
+            return
+        }
+
+        if keeperDeferredUntilSCO && headset.isInSCO && !engageInFlight {
+            keeperDeferredUntilSCO = false
+            if prewarmMic {
+                startKeeperForCurrentDevice()
+            }
+        }
+
+        recoverFromLowStereoIfNeeded(headset)
+        recomputeState()
+    }
+
+    // MARK: - Core State Machine
+
+    private var isPausedForSystemEvent: Bool {
+        (pauseOnSleep && isSleeping) || (pauseOnScreenLock && isScreenLocked) || isIdlePaused
+    }
+
+    private func handleToggleChanged() {
+        isIdlePaused = false
+        pendingDeviceID = 0
+        pendingAudioPauseDeviceID = 0
+        cancelAudioPauseRecheck()
+        if isEnabled {
+            lowStereoRecoveryUsed = false
+            engageIfPossible()
+        } else {
+            disengage(reason: "manual toggle off")
+        }
+    }
+
+    private func handlePrewarmChanged() {
+        guard isEnabled, activeBtfoDeviceID != 0, !engageInFlight else { return }
+        if prewarmMic {
+            startKeeperForCurrentDevice()
+        } else {
+            keeperDeferredUntilSCO = false
+            engine.stopKeeper { [weak self] in
+                Self.onMain { self?.isKeeperHolding = false }
+            }
+        }
+    }
+
+    private func engageIfPossible() {
+        guard isEnabled, !isPausedForSystemEvent,
+              let headset = selectedHeadset, headset.canUseStereoHFP
+        else {
+            recomputeState()
+            return
+        }
+        engage(headset: headset)
+    }
+
+    private func engage(headset: BluetoothHeadsetDevice) {
+        let outputID = headset.outputDeviceID
+        guard outputID != 0, headset.canUseStereoHFP else {
+            recomputeState()
+            return
+        }
+
+        // Already engaged (or engaging) on this device
+        if activeBtfoDeviceID == outputID {
+            if !engageInFlight && prewarmMic && !isKeeperHolding && headset.isInSCO {
+                startKeeperForCurrentDevice()
+            }
+            recomputeState()
+            return
+        }
+
+        // Release any previous device first; the engine runs the release before this engage.
+        if activeBtfoDeviceID != 0 {
+            disengage(reason: "switching devices")
+        }
+
+        // Apple only upgrades to 48 kHz High Stereo when output IO is idle at btfo=1
+        // (BTUnifiedAudioDevice::SetFormat checks the virtual output device's IO count).
+        if headset.isOutputRunning {
+            if pendingAudioPauseDeviceID != outputID {
+                EventLog.shared.log(
+                    "Audio is playing on \(headset.name); waiting for playback to pause before btfo=1 so it lands in 48 kHz instead of 24 kHz"
+                )
+            }
+            pendingAudioPauseDeviceID = outputID
+            recomputeState()
+            return
+        }
+
+        pendingDeviceID = 0
+        pendingAudioPauseDeviceID = 0
+        cancelAudioPauseRecheck()
+
+        let gen = bumpGeneration()
+        let inputID = headset.inputDeviceID ?? 0
+        activeBtfoDeviceID = outputID
+        activeInputDeviceID = inputID
+        engageInFlight = true
+        keeperDeferredUntilSCO = false
+        state = .enabling
+
+        let micAuth = micAuthorization()
+        micAuthStatus = micAuth
+        if prewarmMic && inputID != 0 && micAuth == .notDetermined {
+            requestMicrophonePermission()
+        }
+        let holdInput = prewarmMic && inputID != 0 && micAuth == .authorized
+
+        EventLog.shared.log("Engaging High Stereo HFP on \(headset.name) (output=\(outputID), input=\(inputID))")
+
+        engine.engage(outputID: outputID, inputID: inputID, holdInput: holdInput, generation: gen) { [weak self] outcome in
+            Self.onMain {
+                self?.handleEngageOutcome(outcome, outputID: outputID, generation: gen, wantedKeeper: holdInput)
+            }
+        }
+    }
+
+    private func handleEngageOutcome(
+        _ outcome: HighStereoEngageOutcome,
+        outputID: AudioDeviceID,
+        generation gen: UInt64,
+        wantedKeeper: Bool
+    ) {
+        guard gen == opGeneration, activeBtfoDeviceID == outputID else { return }
+        engageInFlight = false
+
+        switch outcome {
+        case .engaged(let keeperHolding, let reachedSCO):
+            isKeeperHolding = keeperHolding
+            keeperDeferredUntilSCO = wantedKeeper && !reachedSCO
+            refreshDevices()
+            for delay in timing.postEngageRefreshDelays {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.opGeneration == gen else { return }
+                        self.refreshDevices()
+                    }
+                }
+            }
+        case .outputBusy:
+            activeBtfoDeviceID = 0
+            activeInputDeviceID = 0
+            pendingAudioPauseDeviceID = outputID
+            refreshDevices()
+        case .waitingForA2DP:
+            activeBtfoDeviceID = 0
+            activeInputDeviceID = 0
+            pendingDeviceID = outputID
+            EventLog.shared.log("Device \(outputID) is already in SCO; waiting for A2DP before setting btfo=1")
+            refreshDevices()
+        case .failed(let status):
+            activeBtfoDeviceID = 0
+            activeInputDeviceID = 0
+            EventLog.shared.log("Engaging High Stereo on device \(outputID) failed (\(status))")
+        case .cancelled:
+            break
+        }
+        recomputeState()
+    }
+
+    private func disengage(reason: String) {
+        bumpGeneration()
+        pendingDeviceID = 0
+        pendingAudioPauseDeviceID = 0
+        cancelAudioPauseRecheck()
+        keeperDeferredUntilSCO = false
+        engageInFlight = false
+        isKeeperHolding = false
+
+        let outputID = activeBtfoDeviceID
+        let inputID = activeInputDeviceID
+        activeBtfoDeviceID = 0
+        activeInputDeviceID = 0
+
+        guard outputID != 0 else {
+            engine.stopKeeper {}
+            recomputeState()
+            return
+        }
+
+        EventLog.shared.log("Disengaging High Stereo HFP on device \(outputID) (\(reason))")
+        releasesInFlight += 1
+        engine.release(outputID: outputID, inputID: inputID, reason: reason) { [weak self] in
+            Self.onMain {
+                guard let self else { return }
+                self.releasesInFlight -= 1
+                self.refreshDevices()
+            }
+        }
+        recomputeState()
+    }
+
+    private func startKeeperForCurrentDevice() {
+        let outputID = activeBtfoDeviceID
+        guard outputID != 0, let inputID = selectedHeadset?.inputDeviceID, inputID != 0 else {
+            return
+        }
+        let auth = micAuthorization()
+        micAuthStatus = auth
+        switch auth {
+        case .authorized:
+            let gen = opGeneration
+            engine.startKeeper(outputID: outputID, inputID: inputID) { [weak self] held in
+                Self.onMain {
+                    guard let self, self.opGeneration == gen else { return }
+                    self.isKeeperHolding = held
+                }
+            }
+        case .notDetermined:
+            requestMicrophonePermission()
+        case .denied, .restricted:
+            EventLog.shared.log("InputKeeper skipped: microphone permission not granted (btfo=1 still active)")
+            isKeeperHolding = false
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleInputDeviceDied(_ deadID: AudioDeviceID) {
+        isKeeperHolding = false
+        if activeBtfoDeviceID != 0, activeInputDeviceID == deadID {
+            disengage(reason: "input device died")
+        } else {
+            refreshDevices()
+        }
+    }
+
+    // MARK: - Output-idle gating and 24 kHz recovery
+
+    private func scheduleAudioPauseRecheck() {
+        guard audioPauseRecheck == nil else { return }
+        let delay = timing.audioPauseRecheckDelay
+        audioPauseRecheck = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.audioPauseRecheck = nil
+            guard self.isEnabled, !self.isPausedForSystemEvent,
+                  let headset = self.selectedHeadset,
+                  headset.outputDeviceID == self.pendingAudioPauseDeviceID,
+                  !headset.isOutputRunning
+            else { return }
+            // The engine re-checks output IO on hardwareQueue right before btfo=1.
+            EventLog.shared.log("Playback paused on \(headset.name); engaging 48 kHz High Stereo")
+            self.engage(headset: headset)
+        }
+    }
+
+    private func cancelAudioPauseRecheck() {
+        audioPauseRecheck?.cancel()
+        audioPauseRecheck = nil
+    }
+
+    /// If btfo=1 still landed in 24 kHz Low Stereo (output started between our check and Apple's),
+    /// cycle once per enable: release -> wait for 'tacl' -> re-engage while output is idle.
+    private func recoverFromLowStereoIfNeeded(_ headset: BluetoothHeadsetDevice) {
+        guard headset.isLowStereo, !engageInFlight, releasesInFlight == 0 else { return }
+
+        if lowStereoLoggedForGeneration != opGeneration {
+            lowStereoLoggedForGeneration = opGeneration
+            EventLog.shared.log(
+                "\(headset.name) settled in \(headset.formattedSampleRate) Low Stereo, not 48 kHz: BTAudioHALPlugin skips the High Stereo upgrade when output IO is running at btfo=1"
+                    + (lowStereoRecoveryUsed ? "; automatic recovery already used this session" : "")
+            )
+        }
+        guard !lowStereoRecoveryUsed else { return }
+        if headset.isOutputRunning {
+            return
+        }
+        lowStereoRecoveryUsed = true
+        EventLog.shared.log("Output is idle; cycling btfo 1 -> 0 -> 1 on \(headset.name) to recover 48 kHz")
+        disengage(reason: "recovering from 24 kHz Low Stereo")
+        engage(headset: headset)
+    }
+
+    private func recomputeState() {
+        guard let headset = selectedHeadset, headset.canUseStereoHFP else {
+            state = .noSupportedDevice
+            return
+        }
+
+        if !isEnabled {
+            state = releasesInFlight > 0 ? .disabling : .off
+            return
+        }
+
+        if pauseOnSleep && isSleeping {
+            state = .pausedForIdleOrLock(reason: "Sleep")
+            return
+        }
+
+        if pauseOnScreenLock && isScreenLocked {
+            state = .pausedForIdleOrLock(reason: "Locked")
+            return
+        }
+
+        if isIdlePaused {
+            state = .pausedForIdleOrLock(reason: "Idle")
+            return
+        }
+
+        if pendingDeviceID == headset.outputDeviceID {
+            state = .pendingMicReset
+            return
+        }
+
+        if pendingAudioPauseDeviceID == headset.outputDeviceID {
+            state = .pendingAudioPause
+            return
+        }
+
+        if activeBtfoDeviceID == headset.outputDeviceID {
+            if engageInFlight {
+                state = .enabling
+            } else if headset.isHighStereo {
+                state = .activeHighStereo
+            } else if headset.isInSCO {
+                state = .activeLowOrDegraded(sampleRate: headset.nominalSampleRate)
+            } else {
+                state = .enabling
+            }
+            return
+        }
+
+        state = releasesInFlight > 0 ? .enabling : .off
+    }
+
+    private nonisolated static func makeHardwareQueue() -> DispatchQueue {
+        DispatchQueue(label: "codes.kaeden.airband.hardwareOps", qos: .userInitiated)
+    }
+
+    private nonisolated static func makeListenerQueue() -> DispatchQueue {
+        DispatchQueue(label: "codes.kaeden.airband.deviceListeners", qos: .userInitiated)
+    }
+
+    @discardableResult
+    private func bumpGeneration() -> UInt64 {
+        opGeneration &+= 1
+        engine.noteRequest(generation: opGeneration)
+        return opGeneration
+    }
+
+    /// Hops to the main actor in FIFO order, so engine completions apply in the order the engine ran them.
+    private nonisolated static func onMain(_ body: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated(body)
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    private func installLifecycleObservers() {
+        let ws = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.isSleeping = true
+                    if self.pauseOnSleep && self.activeBtfoDeviceID != 0 {
+                        self.disengage(reason: "system sleep")
+                    } else {
+                        self.recomputeState()
+                    }
+                }
+            }
+        )
+        workspaceObservers.append(
+            ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.isSleeping = false
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    // Device IDs can change across sleep; the fresh scan re-engages if enabled.
+                    self.refreshDevices()
+                }
+            }
+        )
+
+        let dnc = DistributedNotificationCenter.default()
+        distributedObservers.append(
+            dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.isScreenLocked = true
+                    if self.pauseOnScreenLock && self.activeBtfoDeviceID != 0 {
+                        self.disengage(reason: "screen locked")
+                    } else {
+                        self.recomputeState()
+                    }
+                }
+            }
+        )
+        distributedObservers.append(
+            dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.isScreenLocked = false
+                    self.isIdlePaused = false
+                    self.refreshDevices()
+                }
+            }
+        )
+    }
+
+    private func startIdleTimer() {
+        idleTimer?.invalidate()
+        idleTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkUserIdle()
+            }
+        }
+    }
+
+    private func checkUserIdle() {
+        guard isEnabled, idleTimeout != .never else {
+            if isIdlePaused {
+                isIdlePaused = false
+                refreshDevices()
+            }
+            return
+        }
+
+        let idleSeconds = currentUserIdleSeconds()
+        let limitSeconds = Double(idleTimeout.rawValue * 60)
+
+        if idleSeconds >= limitSeconds {
+            guard activeBtfoDeviceID != 0 else { return }
+            if deferReleaseWhilePlaying,
+               let headset = selectedHeadset,
+               headset.isOutputRunning {
+                EventLog.shared.log("Idle timeout reached, deferring Stereo HFP release while audio is playing")
+                return
+            }
+            isIdlePaused = true
+            disengage(reason: "user idle \(idleTimeout.label)")
+        } else if isIdlePaused && idleSeconds < 30.0 {
+            EventLog.shared.log("User activity resumed; re-engaging High Stereo HFP")
+            isIdlePaused = false
+            refreshDevices()
+        }
+    }
+
+    private func currentUserIdleSeconds() -> TimeInterval {
+        let events: [CGEventType] = [
+            .keyDown,
+            .mouseMoved,
+            .leftMouseDown,
+            .rightMouseDown,
+            .scrollWheel,
+            .flagsChanged
+        ]
+        var minSeconds = TimeInterval.greatestFiniteMagnitude
+        for type in events {
+            let secs = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: type)
+            if secs < minSeconds {
+                minSeconds = secs
+            }
+        }
+        return minSeconds == .greatestFiniteMagnitude ? 0 : minSeconds
+    }
+}
+
+/// CoreAudio property listeners that trigger rescans. Confined to the controller's `discoveryQueue`,
+/// since adding and removing listeners are blocking CoreAudio calls.
+private final class DeviceListenerRegistry: @unchecked Sendable {
+    private let hardware: BluetoothAudioHardwareProviding
+    private let listenerQueue: DispatchQueue
+    /// Set once on the main actor before any listener is installed.
+    var onChange: (@Sendable () -> Void)?
+
+    private var systemListeners: [CoreAudioListenerToken] = []
+    private var deviceListeners: [CoreAudioListenerToken] = []
+    private var observedOutputID: AudioDeviceID = 0
+    private var observedInputID: AudioDeviceID = 0
+
+    init(hardware: BluetoothAudioHardwareProviding, listenerQueue: DispatchQueue) {
+        self.hardware = hardware
+        self.listenerQueue = listenerQueue
+    }
+
+    func installSystemListeners() {
+        let sysObj = AudioObjectID(kAudioObjectSystemObject)
+        for sel in [
+            kAudioHardwarePropertyDevices,
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioHardwarePropertyDefaultInputDevice
+        ] {
+            if let token = addListener(objectID: sysObj, selector: sel) {
+                systemListeners.append(token)
+            }
+        }
+    }
+
+    func observe(_ headset: BluetoothHeadsetDevice?) {
+        let outID = headset?.outputDeviceID ?? 0
+        let inID = headset?.inputDeviceID ?? 0
+        if outID == observedOutputID && inID == observedInputID {
+            return
+        }
+
+        deviceListeners.forEach { $0.invalidate() }
+        deviceListeners.removeAll()
+        observedOutputID = outID
+        observedInputID = inID
+
+        if outID != 0 {
+            for sel in [
+                BluetoothAudioProperty.currentAudioProfile,
+                kAudioDevicePropertyNominalSampleRate,
+                kAudioDevicePropertyDeviceIsRunningSomewhere,
+                kAudioDevicePropertyDeviceIsAlive
+            ] {
+                if let token = addListener(objectID: outID, selector: sel) {
+                    deviceListeners.append(token)
+                }
+            }
+        }
+
+        if inID != 0 && inID != outID,
+           let token = addListener(objectID: inID, selector: kAudioDevicePropertyDeviceIsRunningSomewhere) {
+            deviceListeners.append(token)
+        }
+    }
+
+    private func addListener(objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> CoreAudioListenerToken? {
+        let address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        return hardware.addPropertyListener(objectID: objectID, address: address, queue: listenerQueue) { [weak self] in
+            self?.onChange?()
+        }
+    }
+}

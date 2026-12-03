@@ -1,0 +1,35 @@
+# Airband
+
+macOS menu bar app (AppKit `NSStatusItem` + `NSMenu`, SwiftPM, no Xcode project) that keeps AirPods in 48 kHz Stereo HFP while the mic is in use.
+
+## Commands
+
+- Test: `swift test`. Run it before every commit; CI runs the same thing.
+- App bundle: `./scripts/build-app.sh` writes `dist/Airband.app`. `SIGN_IDENTITY=-` forces ad-hoc signing.
+- DMG: `./scripts/make-dmg.sh` (after build-app).
+- Release: `./scripts/release.sh <version>` builds, tests, signs/notarizes from the local Keychain, pushes the tag and DMG artifact to Tangled (`org.tangled.repo.artifact`), and updates the signed `appcast.xml` on Tangled's `releases` branch.
+
+## Invariants
+
+- Bundle ID `codes.kaeden.airband`, `SUFeedURL` and `SUPublicEDKey` in `Resources/Info.plist` are permanent. Installed copies trust only that feed and key; changing either strands every user on their current version.
+- `SURequireSignedFeed` is on, so `appcast.xml` must come from `generate_appcast` with the EdDSA key. `scripts/release.sh` fails if the feed isn't signed. Don't hand-edit an appcast.
+- The binary must be stamped with the real SDK (`otool -l` shows `sdk 27.2`, `minos 26.0`); a lower SDK stamp drops the app into pre-Liquid-Glass compatibility mode. `build-app.sh` checks this and fails otherwise.
+- Sign inside-out (Sparkle XPC services, Autoupdate, Updater.app, framework, then the app). Never `codesign --deep` to sign.
+- Sparkle must never show UI. All update state goes through `QuietUserDriver` → `Updater.status` → the menu bar dot and menu rows in `StatusBarMenuController`. Don't use `SPUStandardUpdaterController` or `SPUStandardUserDriver`.
+- No CoreAudio call runs on the main thread, reads included. btfo writes and InputKeeper start/stop go through `HighStereoTransitionEngine` on `hardwareQueue`; device scans and listener registration run on `discoveryQueue`. Blocking main makes the menu switch stutter.
+- Order of a High Stereo transition (`HighStereoTransitionEngine`): never send btfo=1 while output IO is running (BTAudioHALPlugin falls back to 24 kHz Low Stereo); start InputKeeper only after `avcp` reads `tsco`; on release, stop InputKeeper and wait for input IO to stop before btfo=0 (otherwise it's ignored), then wait for `tacl` before any later btfo=1. Releases are never cancelled.
+- UserDefaults keys are prefixed `Airband.`; dispatch queue labels are `codes.kaeden.airband.*`.
+
+## Layout
+
+- `Sources/Airband/Audio/`: device discovery (`BluetoothAudioHardware`), mode control (`AirbandController`), volume/balance protection (`StereoHFPVolumeController`, `SystemAudioVolume`), mic prewarm (`InputKeeper`).
+- `Sources/Airband/UI/StatusBarMenuController.swift`: the whole menu and the menu bar icon, including the update dot (`MenuBarIcon`).
+- `Sources/Airband/Updates/Updater.swift`: Sparkle wrapper. Tests drive `QuietUserDriver`'s `handle…` methods directly, not the `SPUUserDriver` methods, because Sparkle's state and item types can't be built in tests.
+- `Resources/AppIcon.icon`: layered Icon Composer icon (Aurora background + glass waveform). `swift scripts/make-icon.swift` regenerates it; `build-app.sh` compiles it with `actool` into `Assets.car` + `AppIcon.icns`. Preview with `ictool Resources/AppIcon.icon --export-image --platform macOS --rendition Default --design-generation 27 ...`.
+- `Tests/AirbandTests/`: `AirbandTests.swift` covers volume/balance against `MockBluetoothAudioHardware`; `HighStereoTransitionTests.swift` drives `AirbandController` against `ScriptedHeadsetHardware`, a fake that mimics BTAudioHALPlugin's ignored-write and 24 kHz behaviors; `UpdaterTests.swift` covers update status transitions.
+
+## Hosting
+
+Primary repo and releases: Tangled (`tangled.org/kaeden.codes/airband`, knot `knot.kaeden.codes`, repo DID `did:plc:zezgnuosvfetf5p2h3nkgg4f`). Push there. `.tangled/workflows/mirror.yml` mirrors branches and tags to `github.com/kaedendev/airband` for GitHub Issues and `.github/workflows/ci.yml` (`swift test`, no secrets). Pushing straight to GitHub forks history away from Tangled; don't.
+
+No signing or notarization secrets live on GitHub. Releases are cut locally with `./scripts/release.sh` using the maintainer's login keychain (`Developer ID Application: Kaeden Murphy (28AUT7GBK3)`, Sparkle EdDSA key under account `codes.kaeden.airband`, `notarytool` keychain profile `airband-notary`, and ATProto app password under `airband-tangled-app-password`). Signed `appcast.xml` is published on Tangled's `releases` branch, which `https://kaeden.codes/apps/airband/appcast.xml` redirects to. The Tangled mirror only needs `GITHUB_MIRROR_SSH_KEY` in Tangled pipeline secrets.

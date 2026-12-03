@@ -1,0 +1,40 @@
+# Mirrors every pushed branch and tag to the public GitHub mirror, where
+# GitHub Issues live and GitHub Actions runs CI (.github/workflows/ci.yml).
+#
+# Needs the GITHUB_MIRROR_SSH_KEY secret: the private half of a write deploy
+# key on kaedendev/airband.
+when:
+  - event: push
+    branch: ["**"]
+    tag: ["**"]
+
+engine: nixery
+
+# The default checkout is a single commit, and GitHub needs full history.
+clone:
+  skip: true
+
+dependencies:
+  nixpkgs:
+    - git
+    - openssh
+
+environment:
+  GITHUB_MIRROR: "git@github.com:kaedendev/airband.git"
+  GITHUB_HOST_KEY: "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+
+steps:
+  - name: Push ref to GitHub
+    command: |
+      set -eu
+      # Nixery containers have no /etc/passwd entry for uid 0, which causes OpenSSH to fail.
+      grep -q ':0:0:' /etc/passwd 2>/dev/null || echo 'root:x:0:0:root:/root:/bin/sh' >> /etc/passwd
+      work="$(mktemp -d)"
+      umask 077
+      printf '%s\n' "$GITHUB_MIRROR_SSH_KEY" > "$work/key"
+      chmod 600 "$work/key"
+      printf '%s\n' "$GITHUB_HOST_KEY" > "$work/known_hosts"
+      export GIT_SSH_COMMAND="ssh -i $work/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$work/known_hosts -o StrictHostKeyChecking=yes"
+      git clone --mirror --quiet "$TANGLED_REPO_URL" "$work/repo.git"
+      git -C "$work/repo.git" push --force "$GITHUB_MIRROR" "$TANGLED_REF:$TANGLED_REF"
+      echo "Mirrored $TANGLED_REF ($TANGLED_SHA) to $GITHUB_MIRROR"
