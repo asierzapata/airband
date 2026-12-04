@@ -236,13 +236,35 @@ mkdir -p "$TMP_DIR/feed"
 cp "dist/${DMG_NAME}" "$TMP_DIR/feed/${DMG_NAME}"
 .build/artifacts/sparkle/Sparkle/bin/generate_appcast \
   --account "$SPARKLE_ACCOUNT" \
-  --download-url-prefix "https://tangled.org/${TANGLED_REPO_SLUG}/artifacts/${ARTIFACT_RKEY}?file=" \
+  --download-url-prefix "https://tangled.org/${TANGLED_REPO_SLUG}/artifacts/" \
   --full-release-notes-url "https://tangled.org/${TANGLED_REPO_SLUG}/tags/${TAG}" \
   --link "https://tangled.org/${TANGLED_REPO_SLUG}" \
   -o dist/appcast.xml "$TMP_DIR/feed"
 
+# generate_appcast resolves DMG filenames relative to --download-url-prefix,
+# so rewrite the enclosure URL to the Tangled artifact rkey URL and re-sign the feed.
+ARTIFACT_URL="https://tangled.org/${TANGLED_REPO_SLUG}/artifacts/${ARTIFACT_RKEY}"
+EXPECTED_PLACEHOLDER="https://tangled.org/${TANGLED_REPO_SLUG}/artifacts/${DMG_NAME}"
+ARTIFACT_URL="$ARTIFACT_URL" EXPECTED_PLACEHOLDER="$EXPECTED_PLACEHOLDER" python3 - <<'PY'
+import os, sys
+path = "dist/appcast.xml"
+old = os.environ["EXPECTED_PLACEHOLDER"]
+new = os.environ["ARTIFACT_URL"]
+text = open(path, "r", encoding="utf-8").read()
+if old not in text:
+    sys.exit(f"error: expected enclosure URL {old} not found in {path}")
+open(path, "w", encoding="utf-8").write(text.replace(old, new, 1))
+PY
+
+.build/artifacts/sparkle/Sparkle/bin/sign_update --account "$SPARKLE_ACCOUNT" dist/appcast.xml
+.build/artifacts/sparkle/Sparkle/bin/sign_update --account "$SPARKLE_ACCOUNT" --verify dist/appcast.xml
+
 grep -q "sparkle-signatures:" dist/appcast.xml || {
   echo "error: dist/appcast.xml is not signed" >&2
+  exit 1
+}
+grep -qF "$ARTIFACT_URL" dist/appcast.xml || {
+  echo "error: dist/appcast.xml missing expected artifact URL ${ARTIFACT_URL}" >&2
   exit 1
 }
 
