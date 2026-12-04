@@ -57,6 +57,10 @@ The primary repo and releases live on Tangled at [tangled.org/kaeden.codes/airba
 
 Releases are built, signed, notarized, and published locally from a Mac with `./scripts/release.sh 1.0.0`, which runs `swift test`, signs and notarizes the app and DMG with the local Keychain, pushes the tag and artifact to Tangled, and updates the signed Sparkle `appcast.xml` on the `releases` branch.
 
+## Credits
+
+Inspired by [Superwhisper Pods](https://github.com/superultrainc/pods), which solves the same AirPods mic and playback quality problem on Linux.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
