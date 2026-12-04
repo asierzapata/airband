@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cut a signed, notarized Airband release from this Mac and publish it on Tangled.
-# Usage: ./scripts/release.sh <version> [--skip-notarize] [--artifact-rkey <rkey>] [--remote <name>]
+# Usage: ./scripts/release.sh <version> [--skip-notarize] [--skip-tap] [--artifact-rkey <rkey>] [--remote <name>]
 #
 # Local prerequisites:
 #   - "Developer ID Application: Kaeden Murphy (28AUT7GBK3)" in login keychain
@@ -16,6 +16,7 @@ cd "$ROOT"
 
 VERSION=""
 SKIP_NOTARIZE=0
+SKIP_TAP=0
 REMOTE="origin"
 ARTIFACT_RKEY=""
 NOTARY_PROFILE="${NOTARY_PROFILE:-airband-notary}"
@@ -25,11 +26,16 @@ TANGLED_PDS="${TANGLED_PDS:-https://pds.kaeden.codes}"
 TANGLED_KNOT="${TANGLED_KNOT:-knot.kaeden.codes}"
 TANGLED_REPO_DID="${TANGLED_REPO_DID:-did:plc:zezgnuosvfetf5p2h3nkgg4f}"
 TANGLED_REPO_SLUG="${TANGLED_REPO_SLUG:-kaeden.codes/airband}"
+HOMEBREW_TAP_REMOTE="${HOMEBREW_TAP_REMOTE:-git@knot.kaeden.codes:did:plc:xwnxs2mxmlhsucsvgaavxdgv}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-notarize)
       SKIP_NOTARIZE=1
+      shift
+      ;;
+    --skip-tap)
+      SKIP_TAP=1
       shift
       ;;
     --artifact-rkey)
@@ -41,7 +47,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 <version> [--skip-notarize] [--artifact-rkey <rkey>] [--remote <name>]"
+      echo "Usage: $0 <version> [--skip-notarize] [--skip-tap] [--artifact-rkey <rkey>] [--remote <name>]"
       exit 0
       ;;
     *)
@@ -281,5 +287,37 @@ git -C "$FEED_WORKTREE" commit -m "release: publish Airband ${VERSION} appcast"
 git -C "$FEED_WORKTREE" push "$REMOTE" HEAD:refs/heads/releases
 git worktree remove --force "$FEED_WORKTREE"
 git branch -D releases-tmp 2>/dev/null || true
+
+if [[ "$SKIP_TAP" -eq 0 && -n "$HOMEBREW_TAP_REMOTE" ]]; then
+  echo "==> Updating Homebrew tap (${HOMEBREW_TAP_REMOTE})..."
+  DMG_SHA256="$(shasum -a 256 "dist/${DMG_NAME}" | awk '{print $1}')"
+  TAP_DIR="$TMP_DIR/homebrew-tap"
+  git clone --depth 1 "$HOMEBREW_TAP_REMOTE" "$TAP_DIR"
+  VERSION="$VERSION" ARTIFACT_RKEY="$ARTIFACT_RKEY" DMG_SHA256="$DMG_SHA256" TAP_CASK="$TAP_DIR/Casks/airband.rb" python3 - <<'PY'
+import os, re, sys
+
+path = os.environ["TAP_CASK"]
+version = os.environ["VERSION"]
+rkey = os.environ["ARTIFACT_RKEY"]
+sha256 = os.environ["DMG_SHA256"]
+
+text = open(path, "r", encoding="utf-8").read()
+updated, n_ver = re.subn(r'version "[^"]+"', f'version "{version},{rkey}"', text, count=1)
+if n_ver != 1:
+    sys.exit(f"error: failed to update version in {path}")
+updated, n_sha = re.subn(r'sha256 "[^"]+"', f'sha256 "{sha256}"', updated, count=1)
+if n_sha != 1:
+    sys.exit(f"error: failed to update sha256 in {path}")
+open(path, "w", encoding="utf-8").write(updated)
+PY
+  ruby -c "$TAP_DIR/Casks/airband.rb" >/dev/null
+  if [[ -n "$(git -C "$TAP_DIR" status --porcelain)" ]]; then
+    git -C "$TAP_DIR" add Casks/airband.rb
+    git -C "$TAP_DIR" commit -m "airband ${VERSION}"
+    git -C "$TAP_DIR" push origin HEAD:refs/heads/main
+  else
+    echo "Homebrew tap already up to date for Airband ${VERSION}"
+  fi
+fi
 
 echo "==> Released Airband ${VERSION} (${TAG}) on https://tangled.org/${TANGLED_REPO_SLUG}/tags"
