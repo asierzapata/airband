@@ -29,6 +29,7 @@ The top row switches Airband on or off and shows the current audio state. Below 
 ## Known limitations
 
 - **Play/Pause stem press:** While Stereo HFP (`tsco`) is active, AirPods firmware remaps a single stem squeeze from media play/pause to call mute/unmute (playing its built-in chime). This happens in AirPods firmware rather than macOS and cannot be disabled over CoreAudio.
+- **Slightly lighter bass / sound signature:** While Stereo HFP (`tsco`) is active, AirPods firmware switches from A2DP media tuning to its bidirectional SCO DSP pipeline and macOS disables Spatial Audio (`spmd = 0`), which makes the low end sound slightly thinner than A2DP.
 - **Switching while audio is playing:** Apple's Bluetooth audio plugin only upgrades to 48 kHz High Stereo when output audio is idle at the moment Stereo HFP engages; if audio is playing, Airband waits for a brief pause before switching so it does not drop to 24 kHz.
 - **Bluetooth HID devices:** Some Bluetooth mice or controllers can force macOS's Bluetooth stack down to 16 kHz mono during SCO; Airband detects this and shows a warning in the menu.
 
