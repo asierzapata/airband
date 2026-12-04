@@ -192,35 +192,34 @@ func volumePercent(_ deviceID: AudioDeviceID) -> Int? {
     return Int((min(max(sum / Float32(count), 0), 1) * 100).rounded())
 }
 
-func volumeDecibels(_ deviceID: AudioDeviceID) -> Double? {
+func volumeDecibels(_ deviceID: AudioDeviceID, fallbackPct: Int?) -> Double? {
+    var measured: Double?
     if let db = getFloat32(deviceID, kAudioDevicePropertyVolumeDecibels, scope: kAudioDevicePropertyScopeOutput, element: kAudioObjectPropertyElementMain) {
-        return Double(db)
-    }
-    var sum: Double = 0
-    var count = 0
-    for ch: UInt32 in [1, 2] {
-        if let db = getFloat32(deviceID, kAudioDevicePropertyVolumeDecibels, scope: kAudioDevicePropertyScopeOutput, element: ch) {
-            sum += Double(db)
-            count += 1
+        measured = Double(db)
+    } else {
+        var sum: Double = 0
+        var count = 0
+        for ch: UInt32 in [1, 2] {
+            if let db = getFloat32(deviceID, kAudioDevicePropertyVolumeDecibels, scope: kAudioDevicePropertyScopeOutput, element: ch) {
+                sum += Double(db)
+                count += 1
+            }
+        }
+        if count > 0 {
+            measured = sum / Double(count)
         }
     }
-    if count > 0 {
-        return sum / Double(count)
+    // Bluetooth HAL devices apply absolute volume in headset firmware and often report 0.0 dB on the host.
+    if let m = measured, !(abs(m) < 0.01 && (fallbackPct ?? 100) < 100) {
+        return m
     }
-    if let scalar = getFloat32(deviceID, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput) {
-        var val = scalar
-        var size = UInt32(MemoryLayout<Float32>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyVolumeScalarToDecibels,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: 1
-        )
-        if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &val) == noErr {
-            return Double(val)
-        }
-        return scalar > 0 ? 20.0 * log10(Double(scalar)) : nil
+    if let scalar = getFloat32(deviceID, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput), scalar > 0 {
+        return 20.0 * log10(Double(scalar))
     }
-    return nil
+    if let pct = fallbackPct, pct > 0 {
+        return 20.0 * log10(Double(pct) / 100.0)
+    }
+    return measured
 }
 
 // MARK: - CoreAudio Process & Airband Inspection
@@ -228,11 +227,36 @@ func volumeDecibels(_ deviceID: AudioDeviceID) -> Double? {
 struct AudioProcessSummary {
     var airbandHoldingInput: Bool = false
     var otherMicActive: Bool = false
+    var otherMicBundles: [String] = []
     var outputClients: Int = 0
 }
 
-func inspectAudioProcesses() -> AudioProcessSummary {
+let ignoredInputBundles: Set<String> = [
+    "com.apple.CoreSpeech",
+    "com.apple.corespeechd",
+    "com.apple.assistantd"
+]
+
+func processDevices(_ processID: AudioObjectID) -> [AudioDeviceID] {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioProcessPropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(processID, &addr, 0, nil, &size) == noErr, size > 0 else {
+        return []
+    }
+    var devs = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+    let status = devs.withUnsafeMutableBytes { buf in
+        AudioObjectGetPropertyData(processID, &addr, 0, nil, &size, buf.baseAddress!)
+    }
+    return status == noErr ? devs : []
+}
+
+func inspectAudioProcesses(headsetInputID: AudioDeviceID? = nil) -> AudioProcessSummary {
     var summary = AudioProcessSummary()
+    let selfPID = getpid()
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyProcessObjectList,
         mScope: kAudioObjectPropertyScopeGlobal,
@@ -249,17 +273,39 @@ func inspectAudioProcesses() -> AudioProcessSummary {
     guard status == noErr else { return summary }
 
     for proc in procs {
+        var pid: pid_t = 0
+        var pidSize = UInt32(MemoryLayout<pid_t>.size)
+        var pidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectGetPropertyData(proc, &pidAddr, 0, nil, &pidSize, &pid)
+        if pid == selfPID { continue }
+
+        let bundleID = getString(proc, kAudioProcessPropertyBundleID) ?? ""
+        let runningAny = getUInt32(proc, kAudioProcessPropertyIsRunning) == 1
         let runningIn = getUInt32(proc, kAudioProcessPropertyIsRunningInput) == 1
         let runningOut = getUInt32(proc, kAudioProcessPropertyIsRunningOutput) == 1
+
         if runningOut {
             summary.outputClients += 1
         }
-        if runningIn {
-            let bundleID = getString(proc, kAudioProcessPropertyBundleID) ?? ""
-            if bundleID == "codes.kaeden.airband" {
+        if bundleID == "codes.kaeden.airband" {
+            // Airband's zero-stream InputKeeper sets IsRunning=1 (and may leave IsRunningInput=0).
+            if runningIn || runningAny {
                 summary.airbandHoldingInput = true
-            } else {
-                summary.otherMicActive = true
+            }
+            continue
+        }
+        if runningIn && !ignoredInputBundles.contains(bundleID) {
+            if let headsetInputID {
+                let devs = processDevices(proc)
+                if !devs.isEmpty && !devs.contains(headsetInputID) { continue }
+            }
+            summary.otherMicActive = true
+            if !bundleID.isEmpty && !summary.otherMicBundles.contains(bundleID) {
+                summary.otherMicBundles.append(bundleID)
             }
         }
     }
@@ -290,9 +336,10 @@ func readAirbandPreferences() -> AirbandPreferences {
           let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
         return AirbandPreferences()
     }
+    // Airband registers both Airband.isEnabled and Airband.prewarmMic with default true.
     return AirbandPreferences(
-        isEnabled: dict["Airband.isEnabled"] as? Bool,
-        prewarmMic: dict["Airband.prewarmMic"] as? Bool
+        isEnabled: (dict["Airband.isEnabled"] as? Bool) ?? true,
+        prewarmMic: (dict["Airband.prewarmMic"] as? Bool) ?? true
     )
 }
 
@@ -559,6 +606,7 @@ func findActiveBluetoothHeadset() -> HeadsetAudioSnapshot? {
     let mediaPlaying = getUInt32(outID, kAudioDevicePropertyDeviceIsRunningSomewhere) == 1
     let micActive = inputID.map { getUInt32($0, kAudioDevicePropertyDeviceIsRunningSomewhere) == 1 } ?? false
 
+    let volPct = volumePercent(outID)
     return HeadsetAudioSnapshot(
         outputDeviceID: outID,
         inputDeviceID: inputID,
@@ -571,8 +619,8 @@ func findActiveBluetoothHeadset() -> HeadsetAudioSnapshot? {
         shen: getUInt32(outID, BTSelector.shen),
         mediaPlaying: mediaPlaying,
         micActive: micActive,
-        volumePct: volumePercent(outID),
-        volumeDb: volumeDecibels(outID),
+        volumePct: volPct,
+        volumeDb: volumeDecibels(outID, fallbackPct: volPct),
         listeningMode: listeningModeLabel(getUInt32(outID, BTSelector.lstm))
     )
 }
@@ -586,11 +634,12 @@ struct DutyCycleStats {
 
     mutating func recordTick() {
         ticks += 1
-        if let hs = findActiveBluetoothHeadset() {
+        let hs = findActiveBluetoothHeadset()
+        if let hs {
             if hs.mediaPlaying { outputRunningTicks += 1 }
             if hs.micActive { micRunningTicks += 1 }
         }
-        let procs = inspectAudioProcesses()
+        let procs = inspectAudioProcesses(headsetInputID: hs?.inputDeviceID)
         if procs.airbandHoldingInput { instantMicHoldingTicks += 1 }
         if procs.otherMicActive { otherMicTicks += 1 }
     }
@@ -719,6 +768,7 @@ let csvHeader = [
     "output_io_duty_pct",
     "mic_io_duty_pct",
     "instant_mic_duty_pct",
+    "other_mic_duty_pct",
     "output_rms_dbfs",
     "output_peak_dbfs",
     "output_active_pct",
@@ -835,7 +885,7 @@ func collectInterval(seconds: Double) -> DutyCycleStats {
 func logSample(duty: DutyCycleStats) {
     let now = iso.string(from: Date())
     let audio = findActiveBluetoothHeadset()
-    let procs = inspectAudioProcesses()
+    let procs = inspectAudioProcesses(headsetInputID: audio?.inputDeviceID)
     let prefs = readAirbandPreferences()
     let meterStats = tapActive ? meter.harvestAndReset() : MeterIntervalStats()
     let headsetBat = audio.map { readHeadsetBattery(matchingName: $0.name) } ?? HeadsetBattery()
@@ -865,6 +915,7 @@ func logSample(duty: DutyCycleStats) {
         optDouble(duty.pct(duty.outputRunningTicks)),
         optDouble(duty.pct(duty.micRunningTicks)),
         optDouble(duty.pct(duty.instantMicHoldingTicks)),
+        optDouble(duty.pct(duty.otherMicTicks)),
         optDouble(meterStats.rmsDbfs),
         optDouble(meterStats.peakDbfs),
         optDouble(meterStats.activePct),
@@ -908,7 +959,9 @@ func logSample(duty: DutyCycleStats) {
             } else {
                 levelStr = "silent"
             }
-            modeDesc = "\(a.name) [\(a.profile) \(rate) vol:\(vol) \(levelStr) im:\(imState) mic:\(procs.otherMicActive ? 1 : 0) mode:\(anc)]"
+            let otherMicPct = duty.pct(duty.otherMicTicks).map { Int($0.rounded()) } ?? 0
+            let micLabel = otherMicPct > 0 ? "mic:\(otherMicPct)%" : "mic:0%"
+            modeDesc = "\(a.name) [\(a.profile) \(rate) vol:\(vol) \(levelStr) im:\(imState) \(micLabel) mode:\(anc)]"
         } else {
             modeDesc = "no Bluetooth headset"
         }
