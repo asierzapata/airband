@@ -1,6 +1,5 @@
 import AppKit
 import AVFoundation
-import Combine
 import CoreAudio
 import CoreGraphics
 import Foundation
@@ -81,44 +80,62 @@ enum IdleTimeoutOption: Int, CaseIterable, Identifiable {
 }
 
 @MainActor
-final class AirbandController: ObservableObject {
-    @Published private(set) var headsets: [BluetoothHeadsetDevice] = []
-    @Published private(set) var selectedHeadset: BluetoothHeadsetDevice?
-    @Published private(set) var state: AirbandModeState = .noSupportedDevice
-    @Published private(set) var isKeeperHolding: Bool = false
-    @Published private(set) var micAuthStatus: AVAuthorizationStatus
-    @Published private(set) var logEntries: [LogEntry] = []
-    @Published private(set) var launchAtLogin: Bool = false
+final class AirbandController {
+    var onStateChange: (() -> Void)?
+    private var pendingStateNotification = false
+
+    private(set) var headsets: [BluetoothHeadsetDevice] = [] {
+        didSet { if headsets != oldValue { notifyStateChange() } }
+    }
+    private(set) var selectedHeadset: BluetoothHeadsetDevice? {
+        didSet { if selectedHeadset != oldValue { notifyStateChange() } }
+    }
+    private(set) var state: AirbandModeState = .noSupportedDevice {
+        didSet { if state != oldValue { notifyStateChange() } }
+    }
+    private(set) var isKeeperHolding: Bool = false {
+        didSet { if isKeeperHolding != oldValue { notifyStateChange() } }
+    }
+    private(set) var micAuthStatus: AVAuthorizationStatus {
+        didSet { if micAuthStatus != oldValue { notifyStateChange() } }
+    }
+    private(set) var launchAtLogin: Bool = false {
+        didSet { if launchAtLogin != oldValue { notifyStateChange() } }
+    }
     /// Names of connected Bluetooth keyboards/mice/controllers, fetched only while the selected
     /// headset is HID-blocked or in 16 kHz mono.
-    @Published private(set) var connectedHIDDevices: [String] = []
+    private(set) var connectedHIDDevices: [String] = [] {
+        didSet { if connectedHIDDevices != oldValue { notifyStateChange() } }
+    }
 
-    @Published var isEnabled: Bool {
+    var isEnabled: Bool {
         didSet {
             defaults.set(isEnabled, forKey: Keys.isEnabled)
             if isEnabled != oldValue {
                 handleToggleChanged()
+                notifyStateChange()
             }
         }
     }
 
-    @Published var prewarmMic: Bool {
+    var prewarmMic: Bool {
         didSet {
             defaults.set(prewarmMic, forKey: Keys.prewarmMic)
             if prewarmMic != oldValue {
                 handlePrewarmChanged()
+                notifyStateChange()
             }
         }
     }
 
-    @Published var autoEnableOnConnect: Bool {
+    var autoEnableOnConnect: Bool {
         didSet {
             defaults.set(autoEnableOnConnect, forKey: Keys.autoEnableOnConnect)
         }
     }
 
     /// Release High Stereo when the Mac goes to sleep (default on).
-    @Published var pauseOnSleep: Bool {
+    var pauseOnSleep: Bool {
         didSet {
             defaults.set(pauseOnSleep, forKey: Keys.pauseOnSleep)
             if pauseOnSleep != oldValue { recomputeState() }
@@ -127,35 +144,49 @@ final class AirbandController: ObservableObject {
 
     /// Release High Stereo when the screen locks (default off, so locking
     /// doesn't drop you out of High Stereo mid-call or mid-song).
-    @Published var pauseOnScreenLock: Bool {
+    var pauseOnScreenLock: Bool {
         didSet {
             defaults.set(pauseOnScreenLock, forKey: Keys.pauseOnScreenLock)
             if pauseOnScreenLock != oldValue { recomputeState() }
         }
     }
 
-    @Published var deferReleaseWhilePlaying: Bool {
+    var deferReleaseWhilePlaying: Bool {
         didSet {
             defaults.set(deferReleaseWhilePlaying, forKey: Keys.deferReleaseWhilePlaying)
         }
     }
 
-    @Published var idleTimeout: IdleTimeoutOption {
+    var idleTimeout: IdleTimeoutOption {
         didSet {
             defaults.set(idleTimeout.rawValue, forKey: Keys.idleTimeout)
         }
     }
 
-    @Published var showMenuBarBadge: Bool {
+    var showMenuBarBadge: Bool {
         didSet {
             defaults.set(showMenuBarBadge, forKey: Keys.showMenuBarBadge)
+            if showMenuBarBadge != oldValue { notifyStateChange() }
         }
     }
 
-    @Published var selectedOutputUID: String? {
+    var selectedOutputUID: String? {
         didSet {
             defaults.set(selectedOutputUID, forKey: Keys.selectedOutputUID)
             refreshDevices()
+        }
+    }
+
+    private func notifyStateChange() {
+        guard onStateChange != nil, !pendingStateNotification else { return }
+        pendingStateNotification = true
+        // DispatchQueue.main fires during .eventTracking too, so live menu rows still update while open.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pendingStateNotification = false
+                self.onStateChange?()
+            }
         }
     }
 
@@ -275,12 +306,6 @@ final class AirbandController: ObservableObject {
 
         if integratesWithSystem {
             self.launchAtLogin = SMAppService.mainApp.status == .enabled
-        }
-
-        EventLog.shared.onChange = { [weak self] in
-            Task { @MainActor in
-                self?.logEntries = EventLog.shared.snapshot()
-            }
         }
 
         inputKeeper.onDeviceDied = { [weak self] deadID in
@@ -419,8 +444,11 @@ final class AirbandController: ObservableObject {
         let registry = listenerRegistry
         let preferredUID = selectedOutputUID
         discoveryQueue.async { [weak self] in
-            let discovered = hw.discoverBluetoothHeadsets()
-            registry.observe(Self.resolveSelection(in: discovered, preferredUID: preferredUID))
+            let discovered = autoreleasepool {
+                let found = hw.discoverBluetoothHeadsets()
+                registry.observe(Self.resolveSelection(in: found, preferredUID: preferredUID))
+                return found
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self?.finishDiscovery(discovered)
@@ -985,11 +1013,13 @@ final class AirbandController: ObservableObject {
 
     private func startIdleTimer() {
         idleTimer?.invalidate()
-        idleTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.checkUserIdle()
             }
         }
+        timer.tolerance = 5.0
+        idleTimer = timer
     }
 
     private func checkUserIdle() {

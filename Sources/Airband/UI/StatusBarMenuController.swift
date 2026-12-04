@@ -1,6 +1,6 @@
 import AppKit
 import AVFoundation
-import Combine
+import Darwin
 import Foundation
 
 /// Native AppKit NSStatusItem + NSMenu UI modeled after macOS 27 Liquid Glass menu bar apps (Tailscale, Control Center):
@@ -13,11 +13,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     private let updater: Updater
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
-    private var cancellables: Set<AnyCancellable> = []
 
-    // Live-updated header & device views so toggling the switch updates in-place with zero flicker
-    private let headerView = MenuHeaderView()
-    private let deviceRowView = MenuDeviceRowView()
+    // Created lazily while the menu is open and released once it closes so idle footprint stays minimal.
+    private var headerView: MenuHeaderView?
+    private var deviceRowView: MenuDeviceRowView?
     private var isMenuOpen = false
     private var awaitingManualUpdateResult = false
     private weak var updateMenuItem: NSMenuItem?
@@ -25,6 +24,21 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     private weak var prewarmMenuItem: NSMenuItem?
     private weak var contextualMenuItem: NSMenuItem?
     private weak var hidWarningMenuItem: NSMenuItem?
+
+    private struct ButtonAppearanceKey: Equatable {
+        let symbolName: String
+        let showUpdateDot: Bool
+        let showBadge: Bool
+        let tag: String?
+    }
+    private struct IconCacheKey: Hashable {
+        let symbolName: String
+        let showUpdateDot: Bool
+    }
+    private var lastButtonAppearance: ButtonAppearanceKey?
+    private var statusIconCache: [IconCacheKey: NSImage] = [:]
+    private var menuTeardownWorkItem: DispatchWorkItem?
+    private var memoryReliefWorkItem: DispatchWorkItem?
 
     init(controller: AirbandController, updater: Updater) {
         self.controller = controller
@@ -36,19 +50,16 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false
         statusItem.menu = menu
 
-        headerView.onToggle = { [weak self] isOn in
-            guard let self else { return }
-            self.controller.isEnabled = isOn
-        }
-
         bindController()
         updateStatusBarButton()
-        rebuildMenu()
+        scheduleMemoryPressureRelief(after: 2.0)
     }
 
     // MARK: - NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
+        menuTeardownWorkItem?.cancel()
+        menuTeardownWorkItem = nil
         isMenuOpen = true
         controller.refreshDevices()
         rebuildMenu()
@@ -56,59 +67,56 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
+        // Wait until menu fade-out and any clicked NSMenuItem action dispatch finish before tearing down.
+        menuTeardownWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.releaseClosedMenuResources()
+            }
+        }
+        menuTeardownWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func releaseClosedMenuResources() {
+        guard !isMenuOpen else { return }
+        menu.removeAllItems()
+        headerView = nil
+        deviceRowView = nil
+        updateMenuItem = nil
+        prewarmMenuItem = nil
+        contextualMenuItem = nil
+        hidWarningMenuItem = nil
+        scheduleMemoryPressureRelief(after: 0.5)
+    }
+
+    /// Returns freed libmalloc/QuartzCore pages to macOS once UI bursts settle.
+    private func scheduleMemoryPressureRelief(after delay: TimeInterval) {
+        memoryReliefWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            malloc_zone_pressure_relief(nil, 0)
+        }
+        memoryReliefWorkItem = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     // MARK: - Reactive Bindings
 
-    // Combine delivery uses DispatchQueue.main, not RunLoop.main: RunLoop.main only fires in .default
-    // mode, so updates would freeze while the NSMenu is open (.eventTracking).
     private func bindController() {
-        Publishers.CombineLatest4(
-            controller.$state,
-            controller.$selectedHeadset,
-            controller.$isEnabled,
-            controller.$isKeeperHolding
-        )
-        .receive(on: DispatchQueue.main)
-        .sink { [weak self] _, _, _, _ in
+        controller.onStateChange = { [weak self] in
             guard let self else { return }
             self.updateStatusBarButton()
             self.syncLiveHeaderAndDeviceViews()
         }
-        .store(in: &cancellables)
 
-        controller.$showMenuBarBadge
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.updateStatusBarButton()
+        updater.onStatusChange = { [weak self] status in
+            guard let self else { return }
+            self.updateStatusBarButton(updateStatus: status)
+            if let item = self.updateMenuItem {
+                self.configureUpdateItem(item, for: status)
             }
-            .store(in: &cancellables)
-
-        controller.$connectedHIDDevices
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.syncLiveHeaderAndDeviceViews()
-            }
-            .store(in: &cancellables)
-
-        Publishers.CombineLatest(controller.$prewarmMic, controller.$micAuthStatus)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _ in
-                self?.syncLiveHeaderAndDeviceViews()
-            }
-            .store(in: &cancellables)
-
-        updater.$status
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
-                guard let self else { return }
-                self.updateStatusBarButton(updateStatus: status)
-                if let item = self.updateMenuItem {
-                    self.configureUpdateItem(item, for: status)
-                }
-                self.presentManualUpdateResultIfNeeded(status)
-            }
-            .store(in: &cancellables)
+            self.presentManualUpdateResultIfNeeded(status)
+        }
     }
 
     private func updateStatusBarButton(updateStatus: UpdateStatus? = nil) {
@@ -125,18 +133,22 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             symbolName = "waveform"
         }
 
-        // 16pt medium matches standard macOS menu bar icon scale (e.g. Wi-Fi, Sound, Tailscale)
-        let config = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
-        if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Airband")?
-            .withSymbolConfiguration(config) {
-            let image = showUpdateDot ? MenuBarIcon.withUpdateDot(symbol) : symbol
-            image.isTemplate = true
-            image.accessibilityDescription = showUpdateDot ? "Airband, update available" : "Airband"
+        let tag = controller.showMenuBarBadge ? menuBarTag : nil
+        let appearance = ButtonAppearanceKey(
+            symbolName: symbolName,
+            showUpdateDot: showUpdateDot,
+            showBadge: controller.showMenuBarBadge,
+            tag: tag
+        )
+        guard appearance != lastButtonAppearance else { return }
+        lastButtonAppearance = appearance
+
+        if let image = cachedStatusBarImage(symbolName: symbolName, showUpdateDot: showUpdateDot) {
             button.image = image
             button.imagePosition = controller.showMenuBarBadge ? .imageLeading : .imageOnly
         }
 
-        if controller.showMenuBarBadge, let tag = menuBarTag {
+        if let tag {
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
             ]
@@ -144,6 +156,24 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         } else {
             button.title = ""
         }
+    }
+
+    private func cachedStatusBarImage(symbolName: String, showUpdateDot: Bool) -> NSImage? {
+        let key = IconCacheKey(symbolName: symbolName, showUpdateDot: showUpdateDot)
+        if let cached = statusIconCache[key] {
+            return cached
+        }
+        // 16pt medium matches standard macOS menu bar icon scale (e.g. Wi-Fi, Sound, Tailscale)
+        let config = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+        guard let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Airband")?
+            .withSymbolConfiguration(config) else {
+            return nil
+        }
+        let image = showUpdateDot ? MenuBarIcon.withUpdateDot(symbol) : symbol
+        image.isTemplate = true
+        image.accessibilityDescription = showUpdateDot ? "Airband, update available" : "Airband"
+        statusIconCache[key] = image
+        return image
     }
 
     private var menuBarTag: String? {
@@ -176,14 +206,23 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         }
 
         // 1. Top Header Row (Airband + status subtitle + native NSSwitch)
+        let header = headerView ?? {
+            let view = MenuHeaderView()
+            view.onToggle = { [weak self] isOn in
+                self?.controller.isEnabled = isOn
+            }
+            headerView = view
+            return view
+        }()
         let headerItem = NSMenuItem()
-        headerItem.view = headerView
+        headerItem.view = header
         menu.addItem(headerItem)
 
         menu.addItem(.separator())
 
         // 2. Device Row (either selector submenu if >1 headset, or clean status row)
         if controller.headsets.count > 1 {
+            deviceRowView = nil
             let pickerItem = NSMenuItem(
                 title: controller.selectedHeadset?.name ?? "Bluetooth Headset",
                 action: nil,
@@ -217,8 +256,13 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             pickerItem.submenu = sub
             menu.addItem(pickerItem)
         } else {
+            let row = deviceRowView ?? {
+                let view = MenuDeviceRowView()
+                deviceRowView = view
+                return view
+            }()
             let deviceItem = NSMenuItem()
-            deviceItem.view = deviceRowView
+            deviceItem.view = row
             menu.addItem(deviceItem)
         }
 
@@ -479,9 +523,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     }
 
     private func syncLiveHeaderAndDeviceViews() {
+        guard isMenuOpen else { return }
         // A HID-blocked headset can still be armed: it engages once the keyboard/mouse disconnects.
         let canEnable = controller.selectedHeadset.map { $0.canUseStereoHFP || $0.isBlockedByHID } ?? false
-        headerView.configure(
+        headerView?.configure(
             title: "Airband",
             subtitle: headerSubtitle,
             isOn: controller.isEnabled,
@@ -499,7 +544,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         }
 
         if let device = controller.selectedHeadset {
-            deviceRowView.configure(
+            deviceRowView?.configure(
                 deviceName: device.name,
                 subtitle: deviceSubtitle,
                 sampleRate: device.formattedSampleRate,
@@ -508,7 +553,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 isConnected: true
             )
         } else {
-            deviceRowView.configure(
+            deviceRowView?.configure(
                 deviceName: "No AirPods Connected",
                 subtitle: "Connect AirPods Pro 2+ or AirPods 4",
                 sampleRate: nil,
@@ -650,6 +695,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         case .idle, .checking, .downloading, .installing:
             break
         }
+        scheduleMemoryPressureRelief(after: 0.5)
     }
 
     private func presentManualUpdateAlert(for status: UpdateStatus) {
@@ -683,6 +729,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         case .idle, .checking, .downloading, .installing:
             break
         }
+        scheduleMemoryPressureRelief(after: 0.5)
     }
 
     @objc private func toggleAutoCheckUpdates() {

@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Foundation
 import Sparkle
 
@@ -258,25 +257,52 @@ final class QuietUpdaterDelegate: NSObject, SPUUpdaterDelegate {
 }
 
 @MainActor
-final class Updater: ObservableObject {
-    @Published private(set) var status: UpdateStatus = .idle
-    /// False when Sparkle couldn't start (unbundled `swift run`, missing feed URL or key).
-    @Published private(set) var isRunning = false
+final class Updater {
+    var onStatusChange: ((UpdateStatus) -> Void)?
+
+    private(set) var status: UpdateStatus = .idle {
+        didSet {
+            if status != oldValue {
+                onStatusChange?(status)
+            }
+        }
+    }
+    /// False when Sparkle isn't available (unbundled `swift run`, missing feed URL or key, or start failed).
+    private(set) var isRunning = false
 
     var hasUpdate: Bool { status.hasUpdate }
     var availableVersion: String? { status.version }
+    /// True once `SPUUpdater` has been instantiated and started. Stays false at launch while
+    /// automatic update checks are off so Sparkle doesn't allocate runtime state until needed.
+    var isSparkleLoaded: Bool { sparkle != nil }
 
     private let driver: QuietUserDriver
     private let delegate: QuietUpdaterDelegate
+    private let defaults: UserDefaults
+    private let bundleSupportsSparkle: Bool
     private var sparkle: SPUUpdater?
     private var quitInstall: (version: String, installNow: () -> Void)?
 
-    /// - Parameter startSparkle: pass false in tests to exercise the state handling without a bundle.
-    init(driver: QuietUserDriver? = nil, delegate: QuietUpdaterDelegate? = nil, startSparkle: Bool = true) {
+    private enum Keys {
+        static let automaticChecks = "SUEnableAutomaticChecks"
+        static let automaticDownloads = "SUAutomaticallyUpdate"
+    }
+
+    /// - Parameter startSparkle: pass false in tests to exercise state handling without a bundle.
+    init(
+        driver: QuietUserDriver? = nil,
+        delegate: QuietUpdaterDelegate? = nil,
+        defaults: UserDefaults = .standard,
+        startSparkle: Bool = true
+    ) {
         let driver = driver ?? QuietUserDriver()
         let delegate = delegate ?? QuietUpdaterDelegate()
         self.driver = driver
         self.delegate = delegate
+        self.defaults = defaults
+        let supported = startSparkle && Self.mainBundleSupportsSparkle()
+        self.bundleSupportsSparkle = supported
+        self.isRunning = supported
 
         driver.onStatusChange = { [weak self] _ in self?.recomputeStatus() }
         delegate.onWillInstallOnQuit = { [weak self] version, installNow in
@@ -288,59 +314,93 @@ final class Updater: ObservableObject {
             self?.recomputeStatus()
         }
 
-        if startSparkle {
-            start()
+        if startSparkle && !supported {
+            EventLog.shared.log("Updater disabled: not running from a bundle with SUFeedURL and SUPublicEDKey")
+        }
+
+        // Only start Sparkle eagerly when the user has opted into automatic background checks.
+        if supported && defaults.bool(forKey: Keys.automaticChecks) {
+            _ = ensureSparkleStarted()
         }
     }
 
-    private func start() {
+    private static func mainBundleSupportsSparkle() -> Bool {
         let bundle = Bundle.main
-        guard bundle.bundleIdentifier != nil,
-              bundle.object(forInfoDictionaryKey: "SUFeedURL") != nil,
-              bundle.object(forInfoDictionaryKey: "SUPublicEDKey") != nil else {
-            EventLog.shared.log("Updater disabled: not running from a bundle with SUFeedURL and SUPublicEDKey")
-            return
-        }
+        return bundle.bundleIdentifier != nil
+            && bundle.object(forInfoDictionaryKey: "SUFeedURL") != nil
+            && bundle.object(forInfoDictionaryKey: "SUPublicEDKey") != nil
+    }
+
+    @discardableResult
+    private func ensureSparkleStarted() -> SPUUpdater? {
+        if let sparkle { return sparkle }
+        guard bundleSupportsSparkle else { return nil }
+        let bundle = Bundle.main
         let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: driver, delegate: delegate)
         do {
             try updater.start()
             sparkle = updater
             isRunning = true
+            return updater
         } catch {
+            isRunning = false
             EventLog.shared.log("Updater failed to start: \(error.localizedDescription)")
+            return nil
         }
     }
 
-    var canCheckForUpdates: Bool { sparkle?.canCheckForUpdates ?? false }
+    var canCheckForUpdates: Bool {
+        if let sparkle {
+            return sparkle.canCheckForUpdates
+        }
+        return isRunning
+    }
 
     /// Mirrors Sparkle's `automaticallyChecksForUpdates` (persisted by Sparkle as SUEnableAutomaticChecks).
     /// Off by default. Turning it off also turns off automatic installs.
     var checksAutomatically: Bool {
-        get { sparkle?.automaticallyChecksForUpdates ?? false }
+        get {
+            if let sparkle { return sparkle.automaticallyChecksForUpdates }
+            return isRunning && defaults.bool(forKey: Keys.automaticChecks)
+        }
         set {
-            sparkle?.automaticallyChecksForUpdates = newValue
-            if !newValue {
-                sparkle?.automaticallyDownloadsUpdates = false
+            guard isRunning else { return }
+            if newValue {
+                ensureSparkleStarted()?.automaticallyChecksForUpdates = true
+            } else if let sparkle {
+                sparkle.automaticallyChecksForUpdates = false
+                sparkle.automaticallyDownloadsUpdates = false
+            } else {
+                defaults.set(false, forKey: Keys.automaticChecks)
+                defaults.set(false, forKey: Keys.automaticDownloads)
             }
-            objectWillChange.send()
         }
     }
 
     /// Mirrors Sparkle's `automaticallyDownloadsUpdates` (persisted by Sparkle as SUAutomaticallyUpdate).
     /// Off by default. Turning it on also turns on automatic checks, which it depends on.
     var installsAutomatically: Bool {
-        get { sparkle?.automaticallyDownloadsUpdates ?? false }
+        get {
+            if let sparkle { return sparkle.automaticallyDownloadsUpdates }
+            return isRunning && defaults.bool(forKey: Keys.automaticDownloads)
+        }
         set {
+            guard isRunning else { return }
             if newValue {
-                sparkle?.automaticallyChecksForUpdates = true
+                if let sparkle = ensureSparkleStarted() {
+                    sparkle.automaticallyChecksForUpdates = true
+                    sparkle.automaticallyDownloadsUpdates = true
+                }
+            } else if let sparkle {
+                sparkle.automaticallyDownloadsUpdates = false
+            } else {
+                defaults.set(false, forKey: Keys.automaticDownloads)
             }
-            sparkle?.automaticallyDownloadsUpdates = newValue
-            objectWillChange.send()
         }
     }
 
     func checkForUpdates() {
-        guard let sparkle, sparkle.canCheckForUpdates else { return }
+        guard let sparkle = ensureSparkleStarted(), sparkle.canCheckForUpdates else { return }
         sparkle.checkForUpdates()
     }
 
@@ -356,7 +416,7 @@ final class Updater: ObservableObject {
             return
         }
         // Nothing staged: run a check that installs straight through if it finds something.
-        guard let sparkle, sparkle.canCheckForUpdates else { return }
+        guard let sparkle = ensureSparkleStarted(), sparkle.canCheckForUpdates else { return }
         driver.armInstallWhenReady()
         sparkle.checkForUpdates()
     }

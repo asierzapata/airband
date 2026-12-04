@@ -139,6 +139,19 @@ final class UpdaterTests: XCTestCase {
         let updater = Updater(startSparkle: false)
         XCTAssertFalse(updater.checksAutomatically)
         XCTAssertFalse(updater.installsAutomatically)
+        XCTAssertFalse(updater.isSparkleLoaded)
+    }
+
+    func testStatusChangesNotifyCallback() {
+        let driver = QuietUserDriver()
+        let updater = Updater(driver: driver, startSparkle: false)
+        var seen: [UpdateStatus] = []
+        updater.onStatusChange = { seen.append($0) }
+
+        driver.handleCheckStarted()
+        driver.handleNotFound()
+
+        XCTAssertEqual(seen, [.checking, .upToDate])
     }
 
     func testBundledInfoPlistMakesUpdatesOptIn() throws {

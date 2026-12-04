@@ -22,7 +22,6 @@ final class EventLog: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [LogEntry] = []
     private let maxEntries = 150
-    var onChange: (@Sendable () -> Void)?
 
     func log(_ message: String) {
         let entry = LogEntry(timestamp: Date(), message: message)
@@ -31,9 +30,7 @@ final class EventLog: @unchecked Sendable {
         if entries.count > maxEntries {
             entries.removeFirst(entries.count - maxEntries)
         }
-        let callback = onChange
         lock.unlock()
-        callback?()
     }
 
     func snapshot() -> [LogEntry] {
@@ -51,8 +48,6 @@ final class EventLog: @unchecked Sendable {
     func clear() {
         lock.lock()
         entries.removeAll()
-        let callback = onChange
         lock.unlock()
-        callback?()
     }
 }
