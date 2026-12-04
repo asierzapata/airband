@@ -1,13 +1,14 @@
 #!/usr/bin/env swift
 // Standalone battery & audio-mode logger for measuring AirPods and Mac battery
-// impact across A2DP vs 48 kHz Stereo HFP, without adding Bluetooth entitlements
-// or background polling to Airband.app.
+// impact across A2DP vs 48 kHz Stereo HFP (with and without Instant Mic),
+// without adding Bluetooth or audio-capture entitlements to Airband.app.
 //
 // Usage:
-//   swift scripts/battery-logger.swift [--interval 60] [--output battery-log.csv] [--once]
+//   swift scripts/battery-logger.swift [--interval 60] [--output battery-log.csv] [--once] [--no-tap]
 
 import AudioToolbox
 import CoreAudio
+import Darwin
 import Foundation
 import IOKit.ps
 
@@ -17,6 +18,7 @@ struct Options {
     var intervalSeconds: Double = 60
     var outputPath: String = "battery-log.csv"
     var once: Bool = false
+    var useProcessTap: Bool = true
 }
 
 func parseArgs() -> Options {
@@ -44,14 +46,18 @@ func parseArgs() -> Options {
         case "--once":
             opts.once = true
             i += 1
+        case "--no-tap":
+            opts.useProcessTap = false
+            i += 1
         case "-h", "--help":
             print("""
             Usage: swift scripts/battery-logger.swift [options]
 
             Options:
-              -i, --interval <seconds>  Polling interval in seconds (default: 60)
+              -i, --interval <seconds>  Logging interval in seconds (default: 60)
               -o, --output <path>       CSV output path (default: battery-log.csv)
-                  --once                Log a single sample and exit
+                  --once                Measure a short window (~1.5s) and exit
+                  --no-tap              Skip CoreAudio Process Tap PCM metering (zero TCC prompts)
             """)
             exit(0)
         default:
@@ -96,7 +102,7 @@ func listeningModeLabel(_ raw: UInt32?) -> String {
     }
 }
 
-// MARK: - CoreAudio Queries
+// MARK: - CoreAudio Helpers
 
 func getUInt32(_ objectID: AudioObjectID, _ selector: AudioObjectPropertySelector,
                scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
@@ -104,6 +110,15 @@ func getUInt32(_ objectID: AudioObjectID, _ selector: AudioObjectPropertySelecto
     var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
     var val: UInt32 = 0
     var size = UInt32(MemoryLayout<UInt32>.size)
+    return AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &val) == noErr ? val : nil
+}
+
+func getFloat32(_ objectID: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> Float32? {
+    var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+    var val: Float32 = 0
+    var size = UInt32(MemoryLayout<Float32>.size)
     return AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &val) == noErr ? val : nil
 }
 
@@ -162,23 +177,13 @@ func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID] {
 }
 
 func volumePercent(_ deviceID: AudioDeviceID) -> Int? {
-    var addr = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-        mScope: kAudioDevicePropertyScopeOutput,
-        mElement: kAudioObjectPropertyElementMain
-    )
-    var vol: Float32 = 0
-    var size = UInt32(MemoryLayout<Float32>.size)
-    if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &vol) == noErr {
+    if let vol = getFloat32(deviceID, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput) {
         return Int((min(max(vol, 0), 1) * 100).rounded())
     }
     var sum: Float32 = 0
     var count = 0
     for ch: UInt32 in [1, 2] {
-        var chAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar, mScope: kAudioDevicePropertyScopeOutput, mElement: ch)
-        var v: Float32 = 0
-        var s = UInt32(MemoryLayout<Float32>.size)
-        if AudioObjectGetPropertyData(deviceID, &chAddr, 0, nil, &s, &v) == noErr {
+        if let v = getFloat32(deviceID, kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: ch) {
             sum += v
             count += 1
         }
@@ -187,7 +192,303 @@ func volumePercent(_ deviceID: AudioDeviceID) -> Int? {
     return Int((min(max(sum / Float32(count), 0), 1) * 100).rounded())
 }
 
+func volumeDecibels(_ deviceID: AudioDeviceID) -> Double? {
+    if let db = getFloat32(deviceID, kAudioDevicePropertyVolumeDecibels, scope: kAudioDevicePropertyScopeOutput, element: kAudioObjectPropertyElementMain) {
+        return Double(db)
+    }
+    var sum: Double = 0
+    var count = 0
+    for ch: UInt32 in [1, 2] {
+        if let db = getFloat32(deviceID, kAudioDevicePropertyVolumeDecibels, scope: kAudioDevicePropertyScopeOutput, element: ch) {
+            sum += Double(db)
+            count += 1
+        }
+    }
+    if count > 0 {
+        return sum / Double(count)
+    }
+    if let scalar = getFloat32(deviceID, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: kAudioDevicePropertyScopeOutput) {
+        var val = scalar
+        var size = UInt32(MemoryLayout<Float32>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalarToDecibels,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: 1
+        )
+        if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &val) == noErr {
+            return Double(val)
+        }
+        return scalar > 0 ? 20.0 * log10(Double(scalar)) : nil
+    }
+    return nil
+}
+
+// MARK: - CoreAudio Process & Airband Inspection
+
+struct AudioProcessSummary {
+    var airbandHoldingInput: Bool = false
+    var otherMicActive: Bool = false
+    var outputClients: Int = 0
+}
+
+func inspectAudioProcesses() -> AudioProcessSummary {
+    var summary = AudioProcessSummary()
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyProcessObjectList,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr, size > 0 else {
+        return summary
+    }
+    var procs = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    let status = procs.withUnsafeMutableBytes { buf in
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, buf.baseAddress!)
+    }
+    guard status == noErr else { return summary }
+
+    for proc in procs {
+        let runningIn = getUInt32(proc, kAudioProcessPropertyIsRunningInput) == 1
+        let runningOut = getUInt32(proc, kAudioProcessPropertyIsRunningOutput) == 1
+        if runningOut {
+            summary.outputClients += 1
+        }
+        if runningIn {
+            let bundleID = getString(proc, kAudioProcessPropertyBundleID) ?? ""
+            if bundleID == "codes.kaeden.airband" {
+                summary.airbandHoldingInput = true
+            } else {
+                summary.otherMicActive = true
+            }
+        }
+    }
+    return summary
+}
+
+struct AirbandPreferences {
+    var isEnabled: Bool?
+    var prewarmMic: Bool?
+}
+
+func readAirbandPreferences() -> AirbandPreferences {
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let candidates = [
+        home.appendingPathComponent("Library/Containers/codes.kaeden.airband/Data/Library/Preferences/codes.kaeden.airband.plist"),
+        home.appendingPathComponent("Library/Preferences/codes.kaeden.airband.plist")
+    ]
+    let existing = candidates.compactMap { url -> (url: URL, mtime: Date)? in
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mtime = attrs[.modificationDate] as? Date else {
+            return nil
+        }
+        return (url, mtime)
+    }.sorted { $0.mtime > $1.mtime }
+
+    guard let newest = existing.first,
+          let data = try? Data(contentsOf: newest.url),
+          let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+        return AirbandPreferences()
+    }
+    return AirbandPreferences(
+        isEnabled: dict["Airband.isEnabled"] as? Bool,
+        prewarmMic: dict["Airband.prewarmMic"] as? Bool
+    )
+}
+
+// MARK: - CoreAudio Process Tap Output Meter
+
+struct MeterIntervalStats {
+    var rmsDbfs: Double?
+    var peakDbfs: Double?
+    var activePct: Double?
+    var framesSampled: UInt64 = 0
+}
+
+final class OutputAudioMeter {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "codes.kaeden.airband.battery-logger.meter", qos: .utility)
+    private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
+    private var aggregateDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var ioProcID: AudioDeviceIOProcID?
+
+    private var sumSquares: Double = 0
+    private var peakAbs: Float = 0
+    private var totalSamples: UInt64 = 0
+    private var activeSamples: UInt64 = 0
+    private var channelCount: UInt32 = 2
+    private let activeThreshold: Float = 0.001 // -60 dBFS
+
+    private(set) var isRunning = false
+
+    func start() -> Bool {
+        guard #available(macOS 14.2, *) else {
+            fputs("note: CoreAudio Process Tap requires macOS 14.2+; falling back to IO duty-cycle metering\n", stderr)
+            return false
+        }
+
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        let tapUUID = UUID()
+        desc.uuid = tapUUID
+        desc.name = "AirbandBatteryLoggerTap"
+        desc.muteBehavior = .unmuted
+        desc.isPrivate = true
+
+        var createdTap: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
+        let tapStatus = AudioHardwareCreateProcessTap(desc, &createdTap)
+        guard tapStatus == noErr, createdTap != AudioObjectID(kAudioObjectUnknown) else {
+            fputs("note: CoreAudio Process Tap unavailable (status \(tapStatus)); grant System Audio Recording or pass --no-tap. Falling back to IO duty-cycle metering.\n", stderr)
+            return false
+        }
+        tapID = createdTap
+
+        var fmt = AudioStreamBasicDescription()
+        var fmtSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var fmtAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectGetPropertyData(tapID, &fmtAddr, 0, nil, &fmtSize, &fmt) == noErr, fmt.mChannelsPerFrame > 0 {
+            channelCount = fmt.mChannelsPerFrame
+        }
+
+        let aggUID = "codes.kaeden.airband.battery-logger.\(tapUUID.uuidString)"
+        // Tap-only aggregate device (empty sub-device list) so we never start IO on the AirPods themselves.
+        let aggDesc: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "AirbandBatteryLoggerMeter",
+            kAudioAggregateDeviceUIDKey: aggUID,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceSubDeviceListKey: [] as [[String: Any]],
+            kAudioAggregateDeviceTapListKey: [
+                [
+                    kAudioSubTapUIDKey: tapUUID.uuidString,
+                    kAudioSubTapDriftCompensationKey: true
+                ]
+            ]
+        ]
+
+        var createdAgg: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        let aggStatus = AudioHardwareCreateAggregateDevice(aggDesc as CFDictionary, &createdAgg)
+        guard aggStatus == noErr, createdAgg != AudioDeviceID(kAudioObjectUnknown) else {
+            fputs("note: failed to create aggregate meter device (status \(aggStatus)); falling back to IO duty-cycle metering.\n", stderr)
+            stop()
+            return false
+        }
+        aggregateDeviceID = createdAgg
+
+        var createdIOProc: AudioDeviceIOProcID?
+        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&createdIOProc, aggregateDeviceID, queue) { [weak self] _, inInputData, _, _, _ in
+            guard let self else { return }
+            self.ingest(bufferList: inInputData)
+        }
+        guard ioStatus == noErr, let ioProc = createdIOProc else {
+            fputs("note: failed to attach meter IOProc (status \(ioStatus)); falling back to IO duty-cycle metering.\n", stderr)
+            stop()
+            return false
+        }
+        ioProcID = ioProc
+
+        let startStatus = AudioDeviceStart(aggregateDeviceID, ioProc)
+        guard startStatus == noErr else {
+            fputs("note: failed to start meter IOProc (status \(startStatus)); falling back to IO duty-cycle metering.\n", stderr)
+            stop()
+            return false
+        }
+
+        isRunning = true
+        return true
+    }
+
+    private func ingest(bufferList: UnsafePointer<AudioBufferList>) {
+        let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: bufferList))
+        var localSumSq: Double = 0
+        var localPeak: Float = 0
+        var localSamples: UInt64 = 0
+        var localActive: UInt64 = 0
+        let threshold = activeThreshold
+
+        for buf in buffers {
+            guard let ptr = buf.mData, buf.mDataByteSize >= MemoryLayout<Float32>.size else { continue }
+            let count = Int(buf.mDataByteSize) / MemoryLayout<Float32>.size
+            let samples = ptr.bindMemory(to: Float32.self, capacity: count)
+            for idx in 0..<count {
+                let s = samples[idx]
+                if !s.isFinite { continue }
+                let a = abs(s)
+                localSumSq += Double(s) * Double(s)
+                if a > localPeak { localPeak = a }
+                if a >= threshold { localActive += 1 }
+                localSamples += 1
+            }
+        }
+
+        guard localSamples > 0 else { return }
+        lock.lock()
+        sumSquares += localSumSq
+        if localPeak > peakAbs { peakAbs = localPeak }
+        totalSamples += localSamples
+        activeSamples += localActive
+        lock.unlock()
+    }
+
+    func harvestAndReset() -> MeterIntervalStats {
+        lock.lock()
+        let sumSq = sumSquares
+        let peak = peakAbs
+        let total = totalSamples
+        let active = activeSamples
+        let channels = UInt64(max(channelCount, 1))
+        sumSquares = 0
+        peakAbs = 0
+        totalSamples = 0
+        activeSamples = 0
+        lock.unlock()
+
+        guard total > 0 else { return MeterIntervalStats() }
+        let rms = sqrt(sumSq / Double(total))
+        let rmsDb: Double? = rms > 1e-6 ? 20.0 * log10(rms) : nil
+        let peakDb: Double? = peak > 1e-6 ? 20.0 * log10(Double(peak)) : nil
+        let activePct = (Double(active) / Double(total)) * 100.0
+        return MeterIntervalStats(
+            rmsDbfs: rmsDb,
+            peakDbfs: peakDb,
+            activePct: activePct,
+            framesSampled: total / channels
+        )
+    }
+
+    func stop() {
+        isRunning = false
+        if aggregateDeviceID != AudioDeviceID(kAudioObjectUnknown) {
+            if let ioProcID {
+                AudioDeviceStop(aggregateDeviceID, ioProcID)
+                AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)
+                self.ioProcID = nil
+            }
+            AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
+            aggregateDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        }
+        if tapID != AudioObjectID(kAudioObjectUnknown) {
+            if #available(macOS 14.2, *) {
+                AudioHardwareDestroyProcessTap(tapID)
+            }
+            tapID = AudioObjectID(kAudioObjectUnknown)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+}
+
+// MARK: - Bluetooth Headset Snapshot & Duty-Cycle Accumulator
+
 struct HeadsetAudioSnapshot {
+    let outputDeviceID: AudioDeviceID
+    let inputDeviceID: AudioDeviceID?
     let name: String
     let profile: String
     let sampleRateHz: Int?
@@ -198,6 +499,7 @@ struct HeadsetAudioSnapshot {
     let mediaPlaying: Bool
     let micActive: Bool
     let volumePct: Int?
+    let volumeDb: Double?
     let listeningMode: String
 }
 
@@ -258,6 +560,8 @@ func findActiveBluetoothHeadset() -> HeadsetAudioSnapshot? {
     let micActive = inputID.map { getUInt32($0, kAudioDevicePropertyDeviceIsRunningSomewhere) == 1 } ?? false
 
     return HeadsetAudioSnapshot(
+        outputDeviceID: outID,
+        inputDeviceID: inputID,
         name: picked.name,
         profile: profile,
         sampleRateHz: rate,
@@ -268,8 +572,33 @@ func findActiveBluetoothHeadset() -> HeadsetAudioSnapshot? {
         mediaPlaying: mediaPlaying,
         micActive: micActive,
         volumePct: volumePercent(outID),
+        volumeDb: volumeDecibels(outID),
         listeningMode: listeningModeLabel(getUInt32(outID, BTSelector.lstm))
     )
+}
+
+struct DutyCycleStats {
+    var ticks: Int = 0
+    var outputRunningTicks: Int = 0
+    var micRunningTicks: Int = 0
+    var instantMicHoldingTicks: Int = 0
+    var otherMicTicks: Int = 0
+
+    mutating func recordTick() {
+        ticks += 1
+        if let hs = findActiveBluetoothHeadset() {
+            if hs.mediaPlaying { outputRunningTicks += 1 }
+            if hs.micActive { micRunningTicks += 1 }
+        }
+        let procs = inspectAudioProcesses()
+        if procs.airbandHoldingInput { instantMicHoldingTicks += 1 }
+        if procs.otherMicActive { otherMicTicks += 1 }
+    }
+
+    func pct(_ count: Int) -> Double? {
+        guard ticks > 0 else { return nil }
+        return (Double(count) / Double(ticks)) * 100.0
+    }
 }
 
 // MARK: - AirPods Battery via system_profiler (zero Bluetooth TCC prompt)
@@ -380,9 +709,23 @@ let csvHeader = [
     "shsp",
     "shal",
     "shen",
+    "airband_enabled",
+    "instant_mic_pref",
+    "instant_mic_holding",
+    "other_mic_active",
     "media_playing",
     "mic_active",
+    "output_clients",
+    "output_io_duty_pct",
+    "mic_io_duty_pct",
+    "instant_mic_duty_pct",
+    "output_rms_dbfs",
+    "output_peak_dbfs",
+    "output_active_pct",
     "volume_pct",
+    "volume_db",
+    "output_effective_dbfs",
+    "meter_mode",
     "listening_mode",
     "left_pct",
     "right_pct",
@@ -398,6 +741,8 @@ func csvEscape(_ s: String) -> String {
     }
     return s
 }
+
+var checkedExistingHeader = false
 
 func appendLine(_ line: String, to url: URL) throws {
     let fm = FileManager.default
@@ -415,12 +760,31 @@ func appendLine(_ line: String, to url: URL) throws {
     }()
     if needsHeader {
         try (csvHeader + "\n" + line + "\n").write(to: url, atomically: true, encoding: .utf8)
+        checkedExistingHeader = true
     } else {
+        if !checkedExistingHeader {
+            checkedExistingHeader = true
+            if let existing = try? String(contentsOf: url, encoding: .utf8),
+               let firstLine = existing.split(separator: "\n", maxSplits: 1).first,
+               String(firstLine) != csvHeader {
+                fputs("warning: \(url.path) has a different CSV header from an older logger version; consider writing to a new --output file\n", stderr)
+            }
+        }
         let fh = try FileHandle(forWritingTo: url)
         defer { try? fh.close() }
         try fh.seekToEnd()
         try fh.write(contentsOf: Data((line + "\n").utf8))
     }
+}
+
+// MARK: - Formatting
+
+func optInt(_ v: Int?) -> String { v.map(String.init) ?? "" }
+func optU32(_ v: UInt32?) -> String { v.map(String.init) ?? "" }
+func optBool(_ v: Bool?) -> String { v.map { $0 ? "1" : "0" } ?? "" }
+func optDouble(_ v: Double?, digits: Int = 1) -> String {
+    guard let v, v.isFinite else { return "" }
+    return String(format: "%.\(digits)f", v)
 }
 
 // MARK: - Main Loop
@@ -430,33 +794,90 @@ let outURL = URL(fileURLWithPath: opts.outputPath, relativeTo: URL(fileURLWithPa
 let iso = ISO8601DateFormatter()
 iso.formatOptions = [.withInternetDateTime]
 
-func optStr(_ v: Int?) -> String { v.map(String.init) ?? "" }
-func optU32(_ v: UInt32?) -> String { v.map(String.init) ?? "" }
+let meter = OutputAudioMeter()
+if opts.useProcessTap {
+    print("Starting CoreAudio Process Tap (approve System Audio Recording if prompted)...")
+    fflush(stdout)
+}
+let tapActive = opts.useProcessTap ? meter.start() : false
+let meterMode = tapActive ? "tap" : "io_only"
 
-func sampleOnce() {
+var shouldExit = false
+let signalQueue = DispatchQueue(label: "codes.kaeden.airband.battery-logger.signals")
+signal(SIGINT, SIG_IGN)
+signal(SIGTERM, SIG_IGN)
+let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: signalQueue)
+let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: signalQueue)
+let handleStop: () -> Void = {
+    shouldExit = true
+    meter.stop()
+    exit(0)
+}
+sigintSource.setEventHandler(handler: handleStop)
+sigtermSource.setEventHandler(handler: handleStop)
+sigintSource.resume()
+sigtermSource.resume()
+
+func collectInterval(seconds: Double) -> DutyCycleStats {
+    var duty = DutyCycleStats()
+    let end = Date().addingTimeInterval(seconds)
+    duty.recordTick()
+    while !shouldExit {
+        let remaining = end.timeIntervalSinceNow
+        if remaining <= 0 { break }
+        Thread.sleep(forTimeInterval: min(1.0, remaining))
+        if shouldExit { break }
+        duty.recordTick()
+    }
+    return duty
+}
+
+func logSample(duty: DutyCycleStats) {
     let now = iso.string(from: Date())
     let audio = findActiveBluetoothHeadset()
+    let procs = inspectAudioProcesses()
+    let prefs = readAirbandPreferences()
+    let meterStats = tapActive ? meter.harvestAndReset() : MeterIntervalStats()
     let headsetBat = audio.map { readHeadsetBattery(matchingName: $0.name) } ?? HeadsetBattery()
     let mac = readMacBattery()
+
+    let effectiveDbfs: Double? = {
+        guard let rms = meterStats.rmsDbfs, let volDb = audio?.volumeDb else { return nil }
+        return rms + volDb
+    }()
 
     let fields: [String] = [
         now,
         audio?.name ?? "",
         audio?.profile ?? "",
-        optStr(audio?.sampleRateHz),
+        optInt(audio?.sampleRateHz),
         audio.map { $0.highStereo ? "1" : "0" } ?? "",
         optU32(audio?.shsp),
         optU32(audio?.shal),
         optU32(audio?.shen),
+        optBool(prefs.isEnabled),
+        optBool(prefs.prewarmMic),
+        procs.airbandHoldingInput ? "1" : "0",
+        procs.otherMicActive ? "1" : "0",
         audio.map { $0.mediaPlaying ? "1" : "0" } ?? "",
         audio.map { $0.micActive ? "1" : "0" } ?? "",
-        optStr(audio?.volumePct),
+        String(procs.outputClients),
+        optDouble(duty.pct(duty.outputRunningTicks)),
+        optDouble(duty.pct(duty.micRunningTicks)),
+        optDouble(duty.pct(duty.instantMicHoldingTicks)),
+        optDouble(meterStats.rmsDbfs),
+        optDouble(meterStats.peakDbfs),
+        optDouble(meterStats.activePct),
+        optInt(audio?.volumePct),
+        optDouble(audio?.volumeDb),
+        optDouble(effectiveDbfs),
+        meterMode,
         audio?.listeningMode ?? "",
-        optStr(headsetBat.left),
-        optStr(headsetBat.right),
-        optStr(headsetBat.caseLevel),
-        optStr(headsetBat.main),
-        optStr(mac.pct),
+        optInt(headsetBat.left),
+        optInt(headsetBat.right),
+        optInt(headsetBat.caseLevel),
+        optInt(headsetBat.main),
+        optInt(mac.pct),
         mac.source
     ]
 
@@ -468,7 +889,26 @@ func sampleOnce() {
             let rate = a.sampleRateHz.map { "\($0 / 1000)kHz" } ?? "—"
             let vol = a.volumePct.map { "\($0)%" } ?? "—"
             let anc = a.listeningMode.isEmpty ? "—" : a.listeningMode
-            modeDesc = "\(a.name) [\(a.profile) \(rate) vol:\(vol) play:\(a.mediaPlaying ? 1 : 0) mic:\(a.micActive ? 1 : 0) mode:\(anc)]"
+            let imState: String
+            if procs.airbandHoldingInput {
+                imState = "hold"
+            } else if prefs.prewarmMic == true {
+                imState = "pref-on"
+            } else if prefs.prewarmMic == false {
+                imState = "off"
+            } else {
+                imState = "?"
+            }
+            let levelStr: String
+            if let rms = meterStats.rmsDbfs, let act = meterStats.activePct {
+                let effStr = effectiveDbfs.map { String(format: " eff:%.1fdB", $0) } ?? ""
+                levelStr = String(format: "rms:%.1fdBFS%@ act:%.0f%%", rms, effStr, act)
+            } else if let ioDuty = duty.pct(duty.outputRunningTicks) {
+                levelStr = String(format: "io:%.0f%%", ioDuty)
+            } else {
+                levelStr = "silent"
+            }
+            modeDesc = "\(a.name) [\(a.profile) \(rate) vol:\(vol) \(levelStr) im:\(imState) mic:\(procs.otherMicActive ? 1 : 0) mode:\(anc)]"
         } else {
             modeDesc = "no Bluetooth headset"
         }
@@ -485,15 +925,23 @@ func sampleOnce() {
     }
 }
 
-print("Logging AirPods & Mac battery every \(Int(opts.intervalSeconds))s to \(outURL.path) (Ctrl+C to stop)")
+print("Logging AirPods & Mac battery every \(Int(opts.intervalSeconds))s to \(outURL.path) [meter: \(meterMode)] (Ctrl+C to stop)")
 fflush(stdout)
-sampleOnce()
-if opts.once { exit(0) }
 
-signal(SIGINT) { _ in exit(0) }
-signal(SIGTERM) { _ in exit(0) }
-
-while true {
-    Thread.sleep(forTimeInterval: opts.intervalSeconds)
-    sampleOnce()
+if opts.once {
+    let duty = collectInterval(seconds: tapActive ? 1.5 : 0.2)
+    logSample(duty: duty)
+    meter.stop()
+    exit(0)
 }
+
+// Log an initial baseline row after a short warm-up window, then full interval rows.
+let initialDuty = collectInterval(seconds: tapActive ? 1.5 : 0.2)
+logSample(duty: initialDuty)
+
+while !shouldExit {
+    let duty = collectInterval(seconds: opts.intervalSeconds)
+    if shouldExit { break }
+    logSample(duty: duty)
+}
+meter.stop()
