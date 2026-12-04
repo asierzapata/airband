@@ -106,6 +106,13 @@ swift test
 echo "==> Building and Developer ID signing Airband ${VERSION} (${BUILD_NUMBER})..."
 ./scripts/build-app.sh
 
+STAMPED_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/Airband.app/Contents/Info.plist)"
+STAMPED_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/Airband.app/Contents/Info.plist)"
+if [[ "$STAMPED_VERSION" != "$VERSION" || "$STAMPED_BUILD" != "$BUILD_NUMBER" ]]; then
+  echo "error: dist/Airband.app stamped ${STAMPED_VERSION} (${STAMPED_BUILD}), expected ${VERSION} (${BUILD_NUMBER})" >&2
+  exit 1
+fi
+
 if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
   echo "==> Notarizing and stapling dist/Airband.app..."
   ditto -c -k --keepParent dist/Airband.app "$TMP_DIR/Airband-notarize.zip"

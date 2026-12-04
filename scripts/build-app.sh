@@ -9,8 +9,8 @@
 #
 # Environment:
 #   DEVELOPER_DIR   Xcode to build with (default: /Applications/Xcode.app/Contents/Developer)
-#   VERSION         CFBundleShortVersionString (default: value in Resources/Info.plist)
-#   BUILD_NUMBER    CFBundleVersion (default: value in Resources/Info.plist)
+#   VERSION         CFBundleShortVersionString (default: derived from git tags/HEAD)
+#   BUILD_NUMBER    CFBundleVersion (default: git rev-list --count HEAD)
 #   SIGN_IDENTITY   codesign identity; "-" for ad-hoc. Default: the Developer ID
 #                   identity below if it's in the keychain, otherwise ad-hoc.
 set -euo pipefail
@@ -73,8 +73,32 @@ if ! otool -l "${APP}/Contents/MacOS/${APP_NAME}" | grep -q "@executable_path/..
 fi
 
 PLIST="${APP}/Contents/Info.plist"
+# Always derive version & build number from git unless explicitly overridden so
+# local/dev builds can never silently stamp a stale Info.plist version.
+if [[ -z "${VERSION:-}" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    exact_tag="$(git describe --tags --exact-match --match 'v*' 2>/dev/null || true)"
+    dirty_suffix=""
+    [[ -n "$(git status --porcelain 2>/dev/null || true)" ]] && dirty_suffix="-dirty"
+    if [[ -n "$exact_tag" && -z "$dirty_suffix" ]]; then
+        VERSION="${exact_tag#v}"
+    elif desc="$(git describe --tags --long --match 'v*' --abbrev=7 2>/dev/null || true)" && [[ -n "$desc" ]]; then
+        # e.g. v1.1.0-2-g9b1e4f6 -> 1.1.0-dev.2+9b1e4f6
+        base_tag="${desc%-*-g*}"
+        rest="${desc#"${base_tag}-"}"
+        commits_ahead="${rest%-g*}"
+        short_sha="${rest##*-g}"
+        VERSION="${base_tag#v}-dev.${commits_ahead}+${short_sha}${dirty_suffix}"
+    else
+        short_sha="$(git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
+        VERSION="0.0.0-dev+${short_sha}${dirty_suffix}"
+    fi
+fi
+if [[ -z "${BUILD_NUMBER:-}" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    BUILD_NUMBER="$(git rev-list --count HEAD)"
+fi
 [[ -n "${VERSION:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$PLIST"
 [[ -n "${BUILD_NUMBER:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$PLIST"
+echo "==> Stamped version $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST") ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST"))"
 
 echo "==> Compiling Resources/AppIcon.icon (Liquid Glass Assets.car + AppIcon.icns fallback)"
 # scripts/make-icon.swift regenerates Resources/AppIcon.icon; it's checked in, so builds don't rerun it.
