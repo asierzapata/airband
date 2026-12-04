@@ -172,8 +172,9 @@ final class QuietUserDriver: NSObject, SPUUserDriver {
     // MARK: SPUUserDriver
 
     func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) {
-        // SUEnableAutomaticChecks is set in Info.plist, so Sparkle shouldn't ask. Answer quietly if it does.
-        reply(SUUpdatePermissionResponse(automaticUpdateChecks: true, sendSystemProfile: false))
+        // Update checks are opt-in (SUEnableAutomaticChecks is false in Info.plist), so Sparkle
+        // shouldn't ask. If it does, decline quietly; the user turns checks on from the menu.
+        reply(SUUpdatePermissionResponse(automaticUpdateChecks: false, sendSystemProfile: false))
     }
 
     func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
@@ -312,10 +313,27 @@ final class Updater: ObservableObject {
 
     var canCheckForUpdates: Bool { sparkle?.canCheckForUpdates ?? false }
 
+    /// Mirrors Sparkle's `automaticallyChecksForUpdates` (persisted by Sparkle as SUEnableAutomaticChecks).
+    /// Off by default. Turning it off also turns off automatic installs.
+    var checksAutomatically: Bool {
+        get { sparkle?.automaticallyChecksForUpdates ?? false }
+        set {
+            sparkle?.automaticallyChecksForUpdates = newValue
+            if !newValue {
+                sparkle?.automaticallyDownloadsUpdates = false
+            }
+            objectWillChange.send()
+        }
+    }
+
     /// Mirrors Sparkle's `automaticallyDownloadsUpdates` (persisted by Sparkle as SUAutomaticallyUpdate).
+    /// Off by default. Turning it on also turns on automatic checks, which it depends on.
     var installsAutomatically: Bool {
         get { sparkle?.automaticallyDownloadsUpdates ?? false }
         set {
+            if newValue {
+                sparkle?.automaticallyChecksForUpdates = true
+            }
             sparkle?.automaticallyDownloadsUpdates = newValue
             objectWillChange.send()
         }

@@ -104,6 +104,16 @@ final class QuietUserDriverTests: XCTestCase {
         XCTAssertEqual(driver.status, .downloading(version: "1.4.0", progress: nil))
     }
 
+    func testPermissionRequestDeclinesAutomaticChecks() {
+        var response: SUUpdatePermissionResponse?
+        let request = SPUUpdatePermissionRequest(systemProfile: [])
+        driver.show(request) { response = $0 }
+
+        let answer = try? XCTUnwrap(response)
+        XCTAssertEqual(answer?.automaticUpdateChecks, false, "update checks are opt-in")
+        XCTAssertEqual(answer?.sendSystemProfile, false)
+    }
+
     func testStatusChangesAreForwarded() {
         var seen: [UpdateStatus] = []
         driver.onStatusChange = { seen.append($0) }
@@ -123,6 +133,31 @@ final class UpdaterTests: XCTestCase {
         XCTAssertFalse(updater.isRunning)
         XCTAssertFalse(updater.hasUpdate)
         XCTAssertFalse(updater.canCheckForUpdates)
+    }
+
+    func testUpdatesAreOptInByDefault() {
+        let updater = Updater(startSparkle: false)
+        XCTAssertFalse(updater.checksAutomatically)
+        XCTAssertFalse(updater.installsAutomatically)
+    }
+
+    func testBundledInfoPlistMakesUpdatesOptIn() throws {
+        let plistURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/Info.plist")
+        let plist = try XCTUnwrap(NSDictionary(contentsOf: plistURL) as? [String: Any])
+        XCTAssertEqual(plist["SUEnableAutomaticChecks"] as? Bool, false)
+        XCTAssertEqual(plist["SUAutomaticallyUpdate"] as? Bool, false)
+        XCTAssertEqual(plist["SUEnableInstallerLauncherService"] as? Bool, true)
+        XCTAssertEqual(plist["SUEnableDownloaderService"] as? Bool, true)
+        XCTAssertNil(plist["NSBluetoothAlwaysUsageDescription"])
+
+        let entitlementsURL = plistURL.deletingLastPathComponent().appendingPathComponent("Airband.entitlements")
+        let entitlements = try XCTUnwrap(NSDictionary(contentsOf: entitlementsURL) as? [String: Any])
+        XCTAssertEqual(entitlements["com.apple.security.app-sandbox"] as? Bool, true)
+        XCTAssertEqual(entitlements["com.apple.security.device.audio-input"] as? Bool, true)
+        XCTAssertNil(entitlements["com.apple.security.network.client"])
+        XCTAssertNil(entitlements["com.apple.security.device.bluetooth"])
     }
 
     func testMirrorsDriverStatus() {

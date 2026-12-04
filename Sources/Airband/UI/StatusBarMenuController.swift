@@ -23,6 +23,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     /// Kept so state changes while the menu is open update these rows in place.
     private weak var prewarmMenuItem: NSMenuItem?
     private weak var contextualMenuItem: NSMenuItem?
+    private weak var hidWarningMenuItem: NSMenuItem?
 
     init(controller: AirbandController, updater: Updater) {
         self.controller = controller
@@ -79,6 +80,13 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.updateStatusBarButton()
+            }
+            .store(in: &cancellables)
+
+        controller.$connectedHIDDevices
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.syncLiveHeaderAndDeviceViews()
             }
             .store(in: &cancellables)
 
@@ -144,7 +152,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             return "…"
         case .activeLowOrDegraded(let rate):
             return rate <= 16_000 ? "16k" : "24k"
-        case .off, .noSupportedDevice, .pausedForIdleOrLock:
+        case .off, .noSupportedDevice, .pausedForIdleOrLock, .blockedByBluetoothHID:
             return nil
         }
     }
@@ -195,7 +203,13 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 item.target = self
                 item.representedObject = device.outputUID
                 item.state = (device.outputUID == controller.selectedHeadset?.outputUID) ? .on : .off
-                item.subtitle = device.canUseStereoHFP ? "Stereo HFP · \(device.formattedSampleRate)" : "Unsupported"
+                if device.canUseStereoHFP {
+                    item.subtitle = "Stereo HFP · \(device.formattedSampleRate)"
+                } else if device.isBlockedByHID {
+                    item.subtitle = "Blocked by BT HID"
+                } else {
+                    item.subtitle = "Unsupported"
+                }
                 sub.addItem(item)
             }
             pickerItem.submenu = sub
@@ -205,6 +219,11 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             deviceItem.view = deviceRowView
             menu.addItem(deviceItem)
         }
+
+        // Bluetooth keyboard/mouse blocking Stereo HFP; hidden otherwise
+        let hidItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        menu.addItem(hidItem)
+        hidWarningMenuItem = hidItem
 
         // Contextual warning / permission row; hidden when there's nothing to say
         let contextualItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -333,6 +352,16 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         checkItem.subtitle = updateCheckSubtitle
         sub.addItem(checkItem)
 
+        let autoCheck = NSMenuItem(
+            title: "Check for Updates Automatically",
+            action: #selector(toggleAutoCheckUpdates),
+            keyEquivalent: ""
+        )
+        autoCheck.target = self
+        autoCheck.isEnabled = updater.isRunning
+        autoCheck.state = updater.checksAutomatically ? .on : .off
+        sub.addItem(autoCheck)
+
         let autoInstall = NSMenuItem(
             title: "Install Updates Automatically",
             action: #selector(toggleAutoInstallUpdates),
@@ -357,12 +386,16 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         sub.autoenablesItems = false
 
         if let d = controller.selectedHeadset {
-            for line in [
+            var lines = [
                 "Profile: \(d.profileLabel)",
                 "Sample Rate: \(d.formattedSampleRate)",
-                "shsp / shen: \(d.stereoHFPSupported ? 1 : 0) / \(d.stereoHFPEnabled ? 1 : 0)",
+                "shsp / shal / shen / btfo: \(Self.flagsLine(d))",
                 "IDs: out \(d.outputDeviceID), in \(d.inputDeviceID.map(String.init) ?? "—")"
-            ] {
+            ]
+            if !controller.connectedHIDDevices.isEmpty {
+                lines.append("BT HID: \(controller.connectedHIDDevices.joined(separator: ", "))")
+            }
+            for line in lines {
                 let info = NSMenuItem(title: line, action: nil, keyEquivalent: "")
                 info.isEnabled = false
                 sub.addItem(info)
@@ -392,6 +425,24 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         sub.addItem(clearItem)
 
         return sub
+    }
+
+    private static func flagsLine(_ d: BluetoothHeadsetDevice) -> String {
+        let shal = d.stereoHFPAllowed.map { $0 ? "1" : "0" } ?? "—"
+        return "\(d.stereoHFPSupported ? 1 : 0) / \(shal) / \(d.stereoHFPEnabled ? 1 : 0) / \(d.formatSettable ? 1 : 0)"
+    }
+
+    private func configureHIDWarningItem(_ item: NSMenuItem) {
+        item.action = nil
+        item.target = nil
+        item.isEnabled = false
+        guard controller.selectedHeadset?.isBlockedByHID == true else {
+            item.title = ""
+            item.isHidden = true
+            return
+        }
+        item.isHidden = false
+        item.title = "Disconnect BT keyboard/mouse for 48 kHz"
     }
 
     private func configureContextualItem(_ item: NSMenuItem) {
@@ -426,7 +477,8 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     }
 
     private func syncLiveHeaderAndDeviceViews() {
-        let canEnable = controller.selectedHeadset?.canUseStereoHFP == true
+        // A HID-blocked headset can still be armed: it engages once the keyboard/mouse disconnects.
+        let canEnable = controller.selectedHeadset.map { $0.canUseStereoHFP || $0.isBlockedByHID } ?? false
         headerView.configure(
             title: "Airband",
             subtitle: headerSubtitle,
@@ -440,6 +492,9 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         if let item = contextualMenuItem {
             configureContextualItem(item)
         }
+        if let item = hidWarningMenuItem {
+            configureHIDWarningItem(item)
+        }
 
         if let device = controller.selectedHeadset {
             deviceRowView.configure(
@@ -447,7 +502,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 subtitle: deviceSubtitle,
                 sampleRate: device.formattedSampleRate,
                 isActiveHighStereo: controller.state == .activeHighStereo,
-                isDegraded: device.isDegradedMono,
+                isDegraded: device.isDegradedMono || device.isBlockedByHID,
                 isConnected: true
             )
         } else {
@@ -482,11 +537,17 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             return "Off"
         case .noSupportedDevice:
             return controller.selectedHeadset == nil ? "Disconnected" : "Unsupported Headset"
+        case .blockedByBluetoothHID:
+            return "Blocked by Bluetooth HID"
         }
     }
 
     private var deviceSubtitle: String {
         guard let device = controller.selectedHeadset else { return "" }
+        if device.isBlockedByHID {
+            let names = controller.connectedHIDDevices
+            return names.isEmpty ? "Blocked by Bluetooth keyboard/mouse" : "Blocked by \(names.joined(separator: ", "))"
+        }
         if !device.canUseStereoHFP {
             return "Stereo HFP not supported"
         }
@@ -567,6 +628,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
     @objc private func checkForUpdates() {
         updater.checkForUpdates()
+    }
+
+    @objc private func toggleAutoCheckUpdates() {
+        updater.checksAutomatically.toggle()
     }
 
     @objc private func toggleAutoInstallUpdates() {

@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Combine
 import CoreAudio
 import CoreGraphics
 import Foundation
@@ -17,6 +18,9 @@ enum AirbandModeState: Equatable {
     /// Output is playing; btfo=1 now would land in 24 kHz Low Stereo, so wait for a pause.
     case pendingAudioPause
     case pausedForIdleOrLock(reason: String)
+    /// The headset supports Stereo HFP but BTAudioHALPlugin reports `shal=0` because a Bluetooth
+    /// keyboard/mouse/controller is connected. Re-engages on its own once `shal` returns to 1.
+    case blockedByBluetoothHID(devices: [String])
 
     var badgeText: String {
         switch self {
@@ -35,6 +39,7 @@ enum AirbandModeState: Equatable {
         case .pendingMicReset: return "Pending Mic Idle"
         case .pendingAudioPause: return "Pause audio for 48 kHz"
         case .pausedForIdleOrLock(let reason): return "Paused (\(reason))"
+        case .blockedByBluetoothHID: return "Blocked by BT HID"
         }
     }
 
@@ -50,7 +55,8 @@ enum AirbandModeState: Equatable {
         switch self {
         case .enabling, .activeHighStereo, .activeLowOrDegraded:
             return true
-        case .off, .disabling, .noSupportedDevice, .pendingMicReset, .pendingAudioPause, .pausedForIdleOrLock:
+        case .off, .disabling, .noSupportedDevice, .pendingMicReset, .pendingAudioPause, .pausedForIdleOrLock,
+             .blockedByBluetoothHID:
             return false
         }
     }
@@ -83,6 +89,9 @@ final class AirbandController: ObservableObject {
     @Published private(set) var micAuthStatus: AVAuthorizationStatus
     @Published private(set) var logEntries: [LogEntry] = []
     @Published private(set) var launchAtLogin: Bool = false
+    /// Names of connected Bluetooth keyboards/mice/controllers, fetched only while the selected
+    /// headset is HID-blocked or in 16 kHz mono.
+    @Published private(set) var connectedHIDDevices: [String] = []
 
     @Published var isEnabled: Bool {
         didSet {
@@ -202,8 +211,15 @@ final class AirbandController: ObservableObject {
     private var distributedObservers: [NSObjectProtocol] = []
     private var lastKnownConnectedUIDs: Set<String> = []
 
+    private let hidLister: BluetoothHIDDeviceListing
+    private let hidRefreshInterval: TimeInterval
+    private var hidFetchInFlight = false
+    private var lastHIDFetch: Date?
+    private var wasBlockedByHID = false
+
     /// - Parameter integratesWithSystem: Pass `false` in tests to skip sleep/lock observers,
     ///   the idle timer and the Launch at Login query.
+    /// - Parameter hidRefreshInterval: Minimum time between IORegistry lookups of HID device names.
     init(
         hardware: BluetoothAudioHardwareProviding = CoreAudioBluetoothHardware.shared,
         inputKeeper: InputKeeperControlling = InputKeeper(),
@@ -211,7 +227,9 @@ final class AirbandController: ObservableObject {
         timing: HighStereoTimingConfig = .default,
         volumeConfig: StereoHFPTransitionConfig = .default,
         micAuthorization: @escaping () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .audio) },
-        integratesWithSystem: Bool = true
+        integratesWithSystem: Bool = true,
+        hidLister: BluetoothHIDDeviceListing = IORegistryBluetoothHIDLister(),
+        hidRefreshInterval: TimeInterval = 15
     ) {
         defaults.register(defaults: [
             Keys.isEnabled: false,
@@ -229,6 +247,8 @@ final class AirbandController: ObservableObject {
         self.timing = timing
         self.micAuthorization = micAuthorization
         self.micAuthStatus = micAuthorization()
+        self.hidLister = hidLister
+        self.hidRefreshInterval = hidRefreshInterval
 
         self.isEnabled = defaults.bool(forKey: Keys.isEnabled)
         self.prewarmMic = defaults.bool(forKey: Keys.prewarmMic)
@@ -300,6 +320,8 @@ final class AirbandController: ObservableObject {
         self.timing = .default
         self.micAuthorization = { .authorized }
         self.micAuthStatus = .authorized
+        self.hidLister = IORegistryBluetoothHIDLister()
+        self.hidRefreshInterval = 15
         self.isEnabled = previewEnabled
         self.prewarmMic = true
         self.autoEnableOnConnect = true
@@ -447,6 +469,8 @@ final class AirbandController: ObservableObject {
             engine.forget(outputID: goneID)
         }
 
+        handleHIDBlocking()
+
         // Auto-enable when supported AirPods connect
         if autoEnableOnConnect && !isEnabled,
            let headset = selectedHeadset,
@@ -503,6 +527,67 @@ final class AirbandController: ObservableObject {
 
         recoverFromLowStereoIfNeeded(headset)
         recomputeState()
+    }
+
+    // MARK: - Bluetooth HID blocking
+
+    /// A connected Bluetooth keyboard/mouse clears `'shal'`. Release Stereo HFP while blocked so the
+    /// next scan after `'shal'` returns to 1 runs a clean engage, and fetch the HID names for the menu.
+    private func handleHIDBlocking() {
+        let headset = selectedHeadset
+        let blocked = headset?.isBlockedByHID ?? false
+
+        if blocked != wasBlockedByHID {
+            wasBlockedByHID = blocked
+            if let headset {
+                EventLog.shared.log(
+                    blocked
+                        ? "Stereo HFP blocked on \(headset.name): a Bluetooth keyboard/mouse is connected (shal=0)"
+                        : "Stereo HFP allowed again on \(headset.name) (shal=1)"
+                )
+            }
+            if !blocked {
+                lowStereoRecoveryUsed = false
+            }
+        }
+
+        if blocked, isEnabled,
+           activeBtfoDeviceID != 0 || pendingDeviceID != 0 || pendingAudioPauseDeviceID != 0 {
+            disengage(reason: "Stereo HFP blocked by Bluetooth HID")
+        }
+
+        if blocked || headset?.isDegradedMono == true {
+            refreshHIDDevicesIfNeeded()
+        } else if !connectedHIDDevices.isEmpty || lastHIDFetch != nil {
+            connectedHIDDevices = []
+            lastHIDFetch = nil
+        }
+    }
+
+    /// Reads HID device names from the IORegistry off the main thread, at most once per `hidRefreshInterval`.
+    private func refreshHIDDevicesIfNeeded() {
+        guard !hidFetchInFlight else { return }
+        if let last = lastHIDFetch, Date().timeIntervalSince(last) < hidRefreshInterval {
+            return
+        }
+        hidFetchInFlight = true
+        lastHIDFetch = Date()
+        let lister = hidLister
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let names = lister.connectedHIDDeviceNames()
+            Self.onMain {
+                guard let self else { return }
+                self.hidFetchInFlight = false
+                guard let names else { return }
+                let stillRelevant = self.selectedHeadset.map { $0.isBlockedByHID || $0.isDegradedMono } ?? false
+                guard stillRelevant, names != self.connectedHIDDevices else { return }
+                self.connectedHIDDevices = names
+                if !names.isEmpty {
+                    EventLog.shared.log("Connected Bluetooth HID: \(names.joined(separator: ", "))")
+                }
+                self.recomputeState()
+            }
+        }
     }
 
     // MARK: - Core State Machine
@@ -766,6 +851,10 @@ final class AirbandController: ObservableObject {
     }
 
     private func recomputeState() {
+        if let headset = selectedHeadset, headset.isBlockedByHID {
+            state = .blockedByBluetoothHID(devices: connectedHIDDevices)
+            return
+        }
         guard let headset = selectedHeadset, headset.canUseStereoHFP else {
             state = .noSupportedDevice
             return
@@ -998,6 +1087,9 @@ private final class DeviceListenerRegistry: @unchecked Sendable {
         if outID != 0 {
             for sel in [
                 BluetoothAudioProperty.currentAudioProfile,
+                BluetoothAudioProperty.stereoHFPSupported,
+                BluetoothAudioProperty.stereoHFPAllowed,
+                BluetoothAudioProperty.stereoHFPEnabled,
                 kAudioDevicePropertyNominalSampleRate,
                 kAudioDevicePropertyDeviceIsRunningSomewhere,
                 kAudioDevicePropertyDeviceIsAlive

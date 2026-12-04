@@ -27,6 +27,7 @@ let package = Package(
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ServiceManagement"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("AppKit")
             ]
         ),

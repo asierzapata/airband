@@ -35,7 +35,7 @@
     <key>SUPublicEDKey</key>
     <string>c2vhmwRkZBqyTXxsQYSHvAbFX0LMfr9Enf0yBi+SFxg=</string>
     <key>SUEnableAutomaticChecks</key>
-    <true/>
+    <false/>
     <key>SUAutomaticallyUpdate</key>
     <false/>
     <key>SUScheduledCheckInterval</key>
@@ -46,6 +46,10 @@
     <true/>
     <key>SUEnableSystemProfiling</key>
     <false/>
+    <key>SUEnableInstallerLauncherService</key>
+    <true/>
+    <key>SUEnableDownloaderService</key>
+    <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Airband holds a silent zero-stream CoreAudio IOProc on your AirPods microphone so dictation and calls start in under 100ms in High Stereo HFP mode. No audio is ever recorded or stored.</string>
 </dict>

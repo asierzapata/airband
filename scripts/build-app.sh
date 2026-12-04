@@ -3,6 +3,10 @@
 # Liquid Glass icon (Assets.car + AppIcon.icns),
 # and an inside-out code signature (no --deep).
 #
+# Airband runs in the App Sandbox with no network entitlement. Sparkle fetches
+# updates through its sandboxed Downloader.xpc (the only binary with
+# network.client) and installs through the unsandboxed Installer.xpc.
+#
 # Environment:
 #   DEVELOPER_DIR   Xcode to build with (default: /Applications/Xcode.app/Contents/Developer)
 #   VERSION         CFBundleShortVersionString (default: value in Resources/Info.plist)
@@ -17,6 +21,10 @@ APP_NAME="Airband"
 DIST="dist"
 APP="${DIST}/${APP_NAME}.app"
 ENTITLEMENTS="Resources/Airband.entitlements"
+# Sparkle's Downloader/Downloader.entitlements. The SwiftPM xcframework ships
+# Downloader.xpc ad-hoc signed with no entitlements, so --preserve-metadata
+# would leave it unsandboxed and without network access.
+DOWNLOADER_ENTITLEMENTS="Resources/SparkleDownloader.entitlements"
 DEFAULT_IDENTITY="Developer ID Application: Kaeden Murphy (28AUT7GBK3)"
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
@@ -104,11 +112,42 @@ fi
 
 SPARKLE="${APP}/Contents/Frameworks/Sparkle.framework"
 "${sign[@]}" "${SPARKLE}/Versions/B/XPCServices/Installer.xpc"
-"${sign[@]}" --preserve-metadata=entitlements "${SPARKLE}/Versions/B/XPCServices/Downloader.xpc"
+"${sign[@]}" --entitlements "$DOWNLOADER_ENTITLEMENTS" "${SPARKLE}/Versions/B/XPCServices/Downloader.xpc"
 "${sign[@]}" "${SPARKLE}/Versions/B/Autoupdate"
 "${sign[@]}" "${SPARKLE}/Versions/B/Updater.app"
 "${sign[@]}" "$SPARKLE"
 "${sign[@]}" --entitlements "$ENTITLEMENTS" "$APP"
 
 codesign --verify --deep --strict --verbose=2 "$APP"
+
+echo "==> Checking sandbox entitlements"
+ENT_TMP="$(mktemp)"
+trap 'rm -f "$ENT_TMP"' EXIT
+entitlement() { # <path> <key>: prints the value, or nothing if absent
+    codesign -d --entitlements - --xml "$1" >"$ENT_TMP" 2>/dev/null || true
+    [[ -s "$ENT_TMP" ]] || return 0
+    /usr/libexec/PlistBuddy -c "Print :$2" "$ENT_TMP" 2>/dev/null || true
+}
+XPC="${SPARKLE}/Versions/B/XPCServices"
+if [[ "$(entitlement "$APP" com.apple.security.app-sandbox)" != "true" ]]; then
+    echo "error: ${APP} must be sandboxed" >&2
+    exit 1
+fi
+if [[ -n "$(entitlement "$APP" com.apple.security.network.client)" ]]; then
+    echo "error: ${APP} must not have com.apple.security.network.client" >&2
+    exit 1
+fi
+if [[ -n "$(entitlement "$APP" com.apple.security.device.bluetooth)" ]]; then
+    echo "error: ${APP} must not have com.apple.security.device.bluetooth" >&2
+    exit 1
+fi
+if [[ "$(entitlement "${XPC}/Downloader.xpc" com.apple.security.app-sandbox)" != "true" ]] \
+    || [[ "$(entitlement "${XPC}/Downloader.xpc" com.apple.security.network.client)" != "true" ]]; then
+    echo "error: Downloader.xpc must be sandboxed with network.client" >&2
+    exit 1
+fi
+if [[ -n "$(entitlement "${XPC}/Installer.xpc" com.apple.security.app-sandbox)" ]]; then
+    echo "error: Installer.xpc must not be sandboxed" >&2
+    exit 1
+fi
 echo "==> Built ${APP}"

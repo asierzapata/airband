@@ -24,6 +24,8 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
     private var listeners: [@Sendable () -> Void] = []
     private var mainThreadCalls: [String] = []
     private var discoveryCount = 0
+    private var allowed: Bool? = true
+    private var shen = true
 
     var scoDelay: TimeInterval = 0.05
     var a2dpDelay: TimeInterval = 0.05
@@ -53,6 +55,17 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
     func setOutputRunning(_ running: Bool) {
         lock.withLock { outputRunning = running }
         fireListeners()
+    }
+
+    /// `'shal'`: false while a Bluetooth keyboard/mouse blocks Stereo HFP. Fires listeners like BTAudioHALPlugin.
+    func setStereoHFPAllowed(_ value: Bool?) {
+        lock.withLock { allowed = value }
+        fireListeners()
+    }
+
+    /// `'shen'` only mirrors whether the current HFP codec is stereo; it reads 0 in A2DP on real hardware.
+    func setStereoHFPEnabledFlag(_ value: Bool) {
+        lock.withLock { shen = value }
     }
 
     func setInputRunning(_ running: Bool) {
@@ -100,7 +113,8 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
     func streamCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int { touch("streamCount"); return 1 }
     func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID] { touch("relatedDevices"); return [Self.inputID] }
     func stereoHFPSupported(_ deviceID: AudioDeviceID) -> Bool { touch("stereoHFPSupported"); return true }
-    func stereoHFPEnabled(_ deviceID: AudioDeviceID) -> Bool { touch("stereoHFPEnabled"); return true }
+    func stereoHFPAllowed(_ deviceID: AudioDeviceID) -> Bool? { touch("stereoHFPAllowed"); return lock.withLock { allowed } }
+    func stereoHFPEnabled(_ deviceID: AudioDeviceID) -> Bool { touch("stereoHFPEnabled"); return lock.withLock { shen } }
     func isFormatSettable(_ deviceID: AudioDeviceID) -> Bool { touch("isFormatSettable"); return true }
 
     func currentAudioProfile(_ deviceID: AudioDeviceID) -> UInt32? {
@@ -183,7 +197,8 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
                 outputUID: "TEST:output",
                 transportType: kAudioDeviceTransportTypeBluetooth,
                 stereoHFPSupported: true,
-                stereoHFPEnabled: true,
+                stereoHFPAllowed: allowed,
+                stereoHFPEnabled: shen,
                 formatSettable: true,
                 currentProfileRaw: profile.rawValue,
                 nominalSampleRate: sampleRate,

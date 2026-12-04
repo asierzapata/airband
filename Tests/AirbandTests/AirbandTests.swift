@@ -36,6 +36,7 @@ final class MockBluetoothAudioHardware: BluetoothAudioHardwareProviding, @unchec
     func streamCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int { 1 }
     func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID] { [101] }
     func stereoHFPSupported(_ deviceID: AudioDeviceID) -> Bool { true }
+    func stereoHFPAllowed(_ deviceID: AudioDeviceID) -> Bool? { true }
     func stereoHFPEnabled(_ deviceID: AudioDeviceID) -> Bool { true }
     func isFormatSettable(_ deviceID: AudioDeviceID) -> Bool { true }
 
@@ -142,6 +143,7 @@ final class AirbandTests: XCTestCase {
     func testFourCCSelectorsMatchBTAudioHALPlugin() {
         XCTAssertEqual(BluetoothAudioProfile.fourCCString(BluetoothAudioProperty.stereoHFPSupported), "shsp")
         XCTAssertEqual(BluetoothAudioProfile.fourCCString(BluetoothAudioProperty.stereoHFPEnabled), "shen")
+        XCTAssertEqual(BluetoothAudioProfile.fourCCString(BluetoothAudioProperty.stereoHFPAllowed), "shal")
         XCTAssertEqual(BluetoothAudioProfile.fourCCString(BluetoothAudioProperty.format), "btfo")
         XCTAssertEqual(BluetoothAudioProfile.fourCCString(BluetoothAudioProperty.currentAudioProfile), "avcp")
         XCTAssertEqual(BluetoothAudioProfile.fourCCString(BluetoothAudioProfile.a2dp.rawValue), "tacl")

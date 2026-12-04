@@ -4,9 +4,15 @@ import Foundation
 
 /// Undocumented CoreAudio selectors implemented by Apple's BTAudioHALPlugin.driver.
 enum BluetoothAudioProperty {
-    /// `'shsp'` — kBluetoothAudioDevicePropertyStereoHFPSupported (UInt32: 0 or 1)
+    /// `'shsp'` — kBluetoothAudioDevicePropertyStereoHFPSupported (UInt32: 0 or 1).
+    /// The headset's capability flag (`mStereoHfpCodecIDSupported != 0`).
     static let stereoHFPSupported: AudioObjectPropertySelector = 0x7368_7370
-    /// `'shen'` — kBluetoothAudioDevicePropertyStereoHFPEnabled (UInt32: 0 or 1)
+    /// `'shal'` — kBluetoothAudioDevicePropertyStereoHFPAllowed (UInt32: 0 or 1).
+    /// 0 while a connected Bluetooth HID device (keyboard, mouse, controller) blocks Stereo HFP.
+    static let stereoHFPAllowed: AudioObjectPropertySelector = 0x7368_616C
+    /// `'shen'` — kBluetoothAudioDevicePropertyStereoHFPEnabled (UInt32: 0 or 1).
+    /// Only reports whether `mCurrentHFPCodecID` is a stereo codec right now, so it reads 0 in A2DP
+    /// and says nothing about whether Stereo HFP can be turned on.
     static let stereoHFPEnabled: AudioObjectPropertySelector = 0x7368_656E
     /// `'btfo'` — kBluetoothAudioDevicePropertyFormat (CFDictionary { "kBluetoothAudioDevicePropertyFormat": NSNumber(UInt32) })
     static let format: AudioObjectPropertySelector = 0x6274_666F
@@ -64,6 +70,8 @@ struct BluetoothHeadsetDevice: Equatable, Identifiable, Sendable {
     let outputUID: String
     let transportType: UInt32
     let stereoHFPSupported: Bool
+    /// `'shal'`; `nil` when the property isn't published (older BTAudioHALPlugin).
+    let stereoHFPAllowed: Bool?
     let stereoHFPEnabled: Bool
     let formatSettable: Bool
     let currentProfileRaw: UInt32?
@@ -72,8 +80,64 @@ struct BluetoothHeadsetDevice: Equatable, Identifiable, Sendable {
     let isInputRunning: Bool
     let isDefaultOutput: Bool
 
+    init(
+        outputDeviceID: AudioDeviceID,
+        inputDeviceID: AudioDeviceID?,
+        name: String,
+        outputUID: String,
+        transportType: UInt32,
+        stereoHFPSupported: Bool,
+        stereoHFPAllowed: Bool? = nil,
+        stereoHFPEnabled: Bool,
+        formatSettable: Bool,
+        currentProfileRaw: UInt32?,
+        nominalSampleRate: Double,
+        isOutputRunning: Bool,
+        isInputRunning: Bool,
+        isDefaultOutput: Bool
+    ) {
+        self.outputDeviceID = outputDeviceID
+        self.inputDeviceID = inputDeviceID
+        self.name = name
+        self.outputUID = outputUID
+        self.transportType = transportType
+        self.stereoHFPSupported = stereoHFPSupported
+        self.stereoHFPAllowed = stereoHFPAllowed
+        self.stereoHFPEnabled = stereoHFPEnabled
+        self.formatSettable = formatSettable
+        self.currentProfileRaw = currentProfileRaw
+        self.nominalSampleRate = nominalSampleRate
+        self.isOutputRunning = isOutputRunning
+        self.isInputRunning = isInputRunning
+        self.isDefaultOutput = isDefaultOutput
+    }
+
+    /// The headset supports Stereo HFP, but a connected Bluetooth keyboard/mouse/controller blocks it (`shal=0`).
+    var isBlockedByHID: Bool {
+        stereoHFPSupported && stereoHFPAllowed == false
+    }
+
+    /// `shen` isn't required: it reads 0 whenever the current HFP codec isn't stereo, including in A2DP.
     var canUseStereoHFP: Bool {
-        stereoHFPSupported && stereoHFPEnabled && formatSettable
+        stereoHFPSupported && formatSettable && !isBlockedByHID
+    }
+
+    /// Usable headsets first, then HID-blocked ones (usable once the keyboard/mouse disconnects),
+    /// then unsupported; within each group the default output, then by name.
+    static func discoveryOrder(_ lhs: BluetoothHeadsetDevice, _ rhs: BluetoothHeadsetDevice) -> Bool {
+        if lhs.discoveryRank != rhs.discoveryRank {
+            return lhs.discoveryRank < rhs.discoveryRank
+        }
+        if lhs.isDefaultOutput != rhs.isDefaultOutput {
+            return lhs.isDefaultOutput
+        }
+        return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    }
+
+    private var discoveryRank: Int {
+        if canUseStereoHFP { return 0 }
+        if isBlockedByHID { return 1 }
+        return 2
     }
 
     var currentProfile: BluetoothAudioProfile? {
@@ -133,6 +197,8 @@ protocol BluetoothAudioHardwareProviding: AnyObject, Sendable {
     func streamCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int
     func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID]
     func stereoHFPSupported(_ deviceID: AudioDeviceID) -> Bool
+    /// `'shal'`: `nil` when the property is missing or the read fails.
+    func stereoHFPAllowed(_ deviceID: AudioDeviceID) -> Bool?
     func stereoHFPEnabled(_ deviceID: AudioDeviceID) -> Bool
     func isFormatSettable(_ deviceID: AudioDeviceID) -> Bool
     func currentAudioProfile(_ deviceID: AudioDeviceID) -> UInt32?
@@ -318,6 +384,11 @@ final class CoreAudioBluetoothHardware: BluetoothAudioHardwareProviding, @unchec
     func stereoHFPSupported(_ deviceID: AudioDeviceID) -> Bool {
         guard deviceID != 0 else { return false }
         return getUInt32Property(objectID: deviceID, selector: BluetoothAudioProperty.stereoHFPSupported) == 1
+    }
+
+    func stereoHFPAllowed(_ deviceID: AudioDeviceID) -> Bool? {
+        guard deviceID != 0 else { return nil }
+        return getUInt32Property(objectID: deviceID, selector: BluetoothAudioProperty.stereoHFPAllowed).map { $0 == 1 }
     }
 
     func stereoHFPEnabled(_ deviceID: AudioDeviceID) -> Bool {
@@ -567,6 +638,7 @@ extension BluetoothAudioHardwareProviding {
                 outputUID: uid,
                 transportType: transport,
                 stereoHFPSupported: stereoHFPSupported(dev),
+                stereoHFPAllowed: stereoHFPAllowed(dev),
                 stereoHFPEnabled: stereoHFPEnabled(dev),
                 formatSettable: isFormatSettable(dev),
                 currentProfileRaw: currentAudioProfile(dev),
@@ -577,15 +649,7 @@ extension BluetoothAudioHardwareProviding {
             ))
         }
 
-        return results.sorted { lhs, rhs in
-            if lhs.canUseStereoHFP != rhs.canUseStereoHFP {
-                return lhs.canUseStereoHFP && !rhs.canUseStereoHFP
-            }
-            if lhs.isDefaultOutput != rhs.isDefaultOutput {
-                return lhs.isDefaultOutput && !rhs.isDefaultOutput
-            }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-        }
+        return results.sorted(by: BluetoothHeadsetDevice.discoveryOrder)
     }
 
     fileprivate func findPairedInputDevice(

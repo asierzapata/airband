@@ -24,20 +24,22 @@ The top row switches Airband on or off and shows the current audio state. Below 
 
 - `Instant Mic (<100ms)` holds a silent, zero-stream CoreAudio input on the AirPods so the microphone starts in under 100 ms. It needs macOS Microphone permission, never records or stores audio, and is optional.
 - `Idle Pause` releases High Stereo after a period of inactivity. It defaults to 10 minutes, with `Keep Active While Playing` on so active audio playback defers the pause.
-- `Options` has `Auto-enable on Connect`, `Pause on Sleep` (on by default), and `Pause on Screen Lock` (off by default, so locking your screen does not drop High Stereo unless you turn it on). It also holds `Show Rate in Menu Bar`, `Launch at Login`, update controls, and a `Diagnostics` submenu for device state and the event log.
+- `Options` has `Auto-enable on Connect`, `Pause on Sleep` (on by default), and `Pause on Screen Lock` (off by default, so locking your screen does not drop High Stereo unless you turn it on). It also holds `Show Rate in Menu Bar`, `Launch at Login`, opt-in update controls, and a `Diagnostics` submenu for device state and the event log.
 
 ## Known limitations
 
 - **Play/Pause stem press:** While Stereo HFP (`tsco`) is active, AirPods firmware remaps a single stem squeeze from media play/pause to call mute/unmute (playing its built-in chime). This happens in AirPods firmware rather than macOS and cannot be disabled over CoreAudio.
 - **Slightly lighter bass / sound signature:** While Stereo HFP (`tsco`) is active, AirPods firmware switches from A2DP media tuning to its bidirectional SCO DSP pipeline and macOS disables Spatial Audio (`spmd = 0`), which makes the low end sound slightly thinner than A2DP.
 - **Switching while audio is playing:** Apple's Bluetooth audio plugin only upgrades to 48 kHz High Stereo when output audio is idle at the moment Stereo HFP engages; if audio is playing, Airband waits for a brief pause before switching so it does not drop to 24 kHz.
-- **Bluetooth HID devices:** Some Bluetooth mice or controllers can force macOS's Bluetooth stack down to 16 kHz mono during SCO; Airband detects this and shows a warning in the menu.
+- **Bluetooth HID devices:** While a Bluetooth keyboard, mouse, trackpad, or game controller is connected, macOS blocks Stereo HFP (`shal = 0`), and some of these devices can also force the Bluetooth stack down to 16 kHz mono during SCO. Airband detects this, shows `Blocked by BT HID` with the connected device names in the menu, and switches back to High Stereo on its own once the device disconnects. Device names come from the IORegistry, so this needs no Bluetooth permission.
 
-## Updates
+## Privacy, sandbox, and updates
 
-Airband checks for updates silently in the background via Sparkle 2 without showing a window. When an update is available, a small dot appears on the menu bar icon and `Update Available (vX.Y.Z) — Install & Restart` appears at the top of the menu. Updates are never installed on quit unless you click install or opt into `Install Updates Automatically` under `Options`; `Check for Updates…` lives there too.
+Airband runs inside the macOS App Sandbox with only the microphone entitlement (`device.audio-input`) on the main app, with no network entitlement and no Bluetooth permission prompt.
 
-The update feed is at `https://kaeden.codes/apps/airband/appcast.xml`, which redirects to the signed `appcast.xml` on Tangled. Both the updates and the feed itself are EdDSA-signed.
+Updates are opt-in. `Check for Updates Automatically` and `Install Updates Automatically` under `Options` are both off by default, and Airband makes zero network calls until you click `Check for Updates…` or opt into automatic checks. When you do check for updates, Sparkle 2's sandboxed `Downloader.xpc` service fetches the signed feed (`https://kaeden.codes/apps/airband/appcast.xml`, redirecting to Tangled) on demand, and `Installer.xpc` handles installation. Updates never show a window: when one is available, a small dot appears on the menu bar icon and `Update Available (vX.Y.Z) — Install & Restart` appears at the top of the menu. Both the updates and the feed itself are EdDSA-signed.
+
+To benchmark AirPods and Mac battery drain across A2DP and Stereo HFP without adding Bluetooth permissions to the app, run the standalone logger alongside Airband: `swift scripts/battery-logger.swift` (logs profile, sample rate, volume, media playback, mic state, ANC/Transparency/Adaptive mode, AirPods L/R/Case %, and Mac battery % to CSV).
 
 ## Building from source
 
