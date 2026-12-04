@@ -62,7 +62,7 @@ swift test
 
 ## Contributing and releases
 
-If anything doesn't work as expected, please open an issue on either [Tangled](https://tangled.org/kaeden.codes/airband/issues) or [GitHub](https://github.com/kaedendev/airband/issues), or open a pull request on [Tangled](https://tangled.org/kaeden.codes/airband/pulls). The primary repo and releases live on Tangled at [tangled.org/kaeden.codes/airband](https://tangled.org/kaeden.codes/airband); [github.com/kaedendev/airband](https://github.com/kaedendev/airband) is a read-only mirror for GitHub Issues, so send patches and pull requests on Tangled rather than GitHub.
+Issues and pull requests are welcome on [Tangled](https://tangled.org/kaeden.codes/airband) or [GitHub](https://github.com/kaedendev/airband). Tangled is the primary repo (mirrored to GitHub), so GitHub PRs are merged upstream on Tangled and mirrored back with author attribution preserved.
 
 Releases are built, signed, notarized, and published locally from a Mac with `./scripts/release.sh 1.0.0`, which runs `swift test`, signs and notarizes the app and DMG with the local Keychain, pushes the tag and artifact to Tangled, updates the signed Sparkle `appcast.xml` on the `releases` branch, and bumps the cask in [kaeden.codes/homebrew-tap](https://tangled.org/kaeden.codes/homebrew-tap).
 
