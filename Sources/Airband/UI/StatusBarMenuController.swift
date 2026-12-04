@@ -19,6 +19,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     private let headerView = MenuHeaderView()
     private let deviceRowView = MenuDeviceRowView()
     private var isMenuOpen = false
+    private var awaitingManualUpdateResult = false
     private weak var updateMenuItem: NSMenuItem?
     /// Kept so state changes while the menu is open update these rows in place.
     private weak var prewarmMenuItem: NSMenuItem?
@@ -105,6 +106,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 if let item = self.updateMenuItem {
                     self.configureUpdateItem(item, for: status)
                 }
+                self.presentManualUpdateResultIfNeeded(status)
             }
             .store(in: &cancellables)
     }
@@ -627,7 +629,60 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     }
 
     @objc private func checkForUpdates() {
+        switch updater.status {
+        case .available, .readyToInstall:
+            presentManualUpdateAlert(for: updater.status)
+            return
+        default:
+            break
+        }
+        guard updater.canCheckForUpdates else { return }
+        awaitingManualUpdateResult = true
         updater.checkForUpdates()
+    }
+
+    private func presentManualUpdateResultIfNeeded(_ status: UpdateStatus) {
+        guard awaitingManualUpdateResult else { return }
+        switch status {
+        case .upToDate, .available, .readyToInstall, .failed:
+            awaitingManualUpdateResult = false
+            presentManualUpdateAlert(for: status)
+        case .idle, .checking, .downloading, .installing:
+            break
+        }
+    }
+
+    private func presentManualUpdateAlert(for status: UpdateStatus) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        switch status {
+        case .upToDate:
+            alert.alertStyle = .informational
+            alert.messageText = "Airband is up to date"
+            let current = Self.displayVersion(
+                Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+            )
+            alert.informativeText = "Airband \(current) is the latest version available."
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        case .available(let version), .readyToInstall(let version):
+            alert.alertStyle = .informational
+            alert.messageText = "Update Available"
+            alert.informativeText = "Airband \(Self.displayVersion(version)) is available."
+            alert.addButton(withTitle: "Install & Restart")
+            alert.addButton(withTitle: "Later")
+            if alert.runModal() == .alertFirstButtonReturn {
+                updater.installAndRestart()
+            }
+        case .failed(let message):
+            alert.alertStyle = .warning
+            alert.messageText = "Update Check Failed"
+            alert.informativeText = message
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        case .idle, .checking, .downloading, .installing:
+            break
+        }
     }
 
     @objc private func toggleAutoCheckUpdates() {
