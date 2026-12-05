@@ -4,7 +4,7 @@
 // without adding Bluetooth or audio-capture entitlements to Airband.app.
 //
 // Usage:
-//   swift scripts/battery-logger.swift [--interval 60] [--output battery-log.csv] [--once] [--no-tap]
+//   swift scripts/battery-logger.swift [--interval 60] [--output battery-log.csv] [--once] [--tap]
 
 import AudioToolbox
 import CoreAudio
@@ -18,7 +18,7 @@ struct Options {
     var intervalSeconds: Double = 60
     var outputPath: String = "battery-log.csv"
     var once: Bool = false
-    var useProcessTap: Bool = true
+    var useProcessTap: Bool = false
 }
 
 func parseArgs() -> Options {
@@ -46,6 +46,9 @@ func parseArgs() -> Options {
         case "--once":
             opts.once = true
             i += 1
+        case "--tap":
+            opts.useProcessTap = true
+            i += 1
         case "--no-tap":
             opts.useProcessTap = false
             i += 1
@@ -56,8 +59,11 @@ func parseArgs() -> Options {
             Options:
               -i, --interval <seconds>  Logging interval in seconds (default: 60)
               -o, --output <path>       CSV output path (default: battery-log.csv)
-                  --once                Measure a short window (~1.5s) and exit
-                  --no-tap              Skip CoreAudio Process Tap PCM metering (zero TCC prompts)
+                  --once                Measure a short window and exit
+                  --tap                 Enable CoreAudio Process Tap PCM metering (dBFS/active %;
+                                        caveat: global tap keeps default output DeviceIsRunningSomewhere=1
+                                        during silence, which can perturb idle battery tests)
+                  --no-tap              Disable Process Tap metering (default)
             """)
             exit(0)
         default:
