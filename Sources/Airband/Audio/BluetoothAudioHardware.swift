@@ -11,8 +11,8 @@ enum BluetoothAudioProperty {
     /// 0 while a connected Bluetooth HID device (keyboard, mouse, controller) blocks Stereo HFP.
     static let stereoHFPAllowed: AudioObjectPropertySelector = 0x7368_616C
     /// `'shen'` — kBluetoothAudioDevicePropertyStereoHFPEnabled (UInt32: 0 or 1).
-    /// Only reports whether `mCurrentHFPCodecID` is a stereo codec right now, so it reads 0 in A2DP
-    /// and says nothing about whether Stereo HFP can be turned on.
+    /// Says nothing about whether Stereo HFP can be turned on: AirPods Pro read 0 in A2DP, while
+    /// AirPods Max 2 read 1 in A2DP, so it can't be relied on either way.
     static let stereoHFPEnabled: AudioObjectPropertySelector = 0x7368_656E
     /// `'btfo'` — kBluetoothAudioDevicePropertyFormat (CFDictionary { "kBluetoothAudioDevicePropertyFormat": NSNumber(UInt32) })
     static let format: AudioObjectPropertySelector = 0x6274_666F
@@ -68,6 +68,8 @@ struct BluetoothHeadsetDevice: Equatable, Identifiable, Sendable {
     let inputDeviceID: AudioDeviceID?
     let name: String
     let outputUID: String
+    /// `kAudioDevicePropertyModelUID`, e.g. `"202d 4c"` (product ID, then vendor ID, in hex).
+    let modelUID: String?
     let transportType: UInt32
     let stereoHFPSupported: Bool
     /// `'shal'`; `nil` when the property isn't published (older BTAudioHALPlugin).
@@ -85,6 +87,7 @@ struct BluetoothHeadsetDevice: Equatable, Identifiable, Sendable {
         inputDeviceID: AudioDeviceID?,
         name: String,
         outputUID: String,
+        modelUID: String? = nil,
         transportType: UInt32,
         stereoHFPSupported: Bool,
         stereoHFPAllowed: Bool? = nil,
@@ -100,6 +103,7 @@ struct BluetoothHeadsetDevice: Equatable, Identifiable, Sendable {
         self.inputDeviceID = inputDeviceID
         self.name = name
         self.outputUID = outputUID
+        self.modelUID = modelUID
         self.transportType = transportType
         self.stereoHFPSupported = stereoHFPSupported
         self.stereoHFPAllowed = stereoHFPAllowed
@@ -117,7 +121,7 @@ struct BluetoothHeadsetDevice: Equatable, Identifiable, Sendable {
         stereoHFPSupported && stereoHFPAllowed == false
     }
 
-    /// `shen` isn't required: it reads 0 whenever the current HFP codec isn't stereo, including in A2DP.
+    /// `shen` isn't required: AirPods Pro read 0 in A2DP, and AirPods Max 2 read 1 there.
     var canUseStereoHFP: Bool {
         stereoHFPSupported && formatSettable && !isBlockedByHID
     }
@@ -138,6 +142,20 @@ struct BluetoothHeadsetDevice: Equatable, Identifiable, Sendable {
         if canUseStereoHFP { return 0 }
         if isBlockedByHID { return 1 }
         return 2
+    }
+
+    /// Apple product IDs (from `modelUID`) of AirPods Max models seen reporting Stereo HFP support.
+    static let airPodsMaxProductIDs: Set<String> = [
+        "202d" // AirPods Max 2
+    ]
+
+    /// AirPods Max, by product ID, or by name when the model UID is missing or unknown.
+    var isAirPodsMax: Bool {
+        if let productID = modelUID?.split(separator: " ").first?.lowercased(),
+           Self.airPodsMaxProductIDs.contains(productID) {
+            return true
+        }
+        return name.localizedCaseInsensitiveContains("AirPods Max")
     }
 
     var currentProfile: BluetoothAudioProfile? {
@@ -193,6 +211,8 @@ protocol BluetoothAudioHardwareProviding: AnyObject, Sendable {
     func transportType(_ deviceID: AudioDeviceID) -> UInt32?
     func deviceName(_ deviceID: AudioDeviceID) -> String?
     func deviceUID(_ deviceID: AudioDeviceID) -> String?
+    /// `kAudioDevicePropertyModelUID`; fakes that don't care get `nil` from the default below.
+    func deviceModelUID(_ deviceID: AudioDeviceID) -> String?
     func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double
     func streamCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int
     func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID]
@@ -333,6 +353,11 @@ final class CoreAudioBluetoothHardware: BluetoothAudioHardwareProviding, @unchec
     func deviceUID(_ deviceID: AudioDeviceID) -> String? {
         guard deviceID != 0 else { return nil }
         return getCFStringProperty(objectID: deviceID, selector: kAudioDevicePropertyDeviceUID)
+    }
+
+    func deviceModelUID(_ deviceID: AudioDeviceID) -> String? {
+        guard deviceID != 0 else { return nil }
+        return getCFStringProperty(objectID: deviceID, selector: kAudioDevicePropertyModelUID)
     }
 
     func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double {
@@ -604,6 +629,8 @@ final class CoreAudioBluetoothHardware: BluetoothAudioHardwareProviding, @unchec
 }
 
 extension BluetoothAudioHardwareProviding {
+    func deviceModelUID(_ deviceID: AudioDeviceID) -> String? { nil }
+
     // MARK: - Device Discovery
 
     func discoverBluetoothHeadsets() -> [BluetoothHeadsetDevice] {
@@ -636,6 +663,7 @@ extension BluetoothAudioHardwareProviding {
                 inputDeviceID: inputID,
                 name: name,
                 outputUID: uid,
+                modelUID: deviceModelUID(dev),
                 transportType: transport,
                 stereoHFPSupported: stereoHFPSupported(dev),
                 stereoHFPAllowed: stereoHFPAllowed(dev),

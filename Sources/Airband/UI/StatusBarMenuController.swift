@@ -229,7 +229,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
                 keyEquivalent: ""
             )
             pickerItem.subtitle = deviceSubtitle
-            if let img = NSImage(systemSymbolName: "airpodspro", accessibilityDescription: nil)?
+            if let img = NSImage(systemSymbolName: HeadsetSymbol.name(for: controller.selectedHeadset), accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 14, weight: .medium)) {
                 img.isTemplate = true
                 pickerItem.image = img
@@ -547,6 +547,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             deviceRowView?.configure(
                 deviceName: device.name,
                 subtitle: deviceSubtitle,
+                symbolName: HeadsetSymbol.name(for: device),
                 sampleRate: device.formattedSampleRate,
                 isActiveHighStereo: controller.state == .activeHighStereo,
                 isDegraded: device.isDegradedMono || device.isBlockedByHID,
@@ -555,7 +556,8 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         } else {
             deviceRowView?.configure(
                 deviceName: "No AirPods Connected",
-                subtitle: "Connect AirPods Pro 2+ or AirPods 4",
+                subtitle: "Connect AirPods Pro 2+, 4 or Max 2",
+                symbolName: HeadsetSymbol.name(for: nil),
                 sampleRate: nil,
                 isActiveHighStereo: false,
                 isDegraded: false,
@@ -959,6 +961,7 @@ private final class MenuDeviceRowView: NSView {
     func configure(
         deviceName: String,
         subtitle: String,
+        symbolName: String,
         sampleRate: String?,
         isActiveHighStereo: Bool,
         isDegraded: Bool,
@@ -969,7 +972,7 @@ private final class MenuDeviceRowView: NSView {
         detailLabel.stringValue = subtitle
 
         let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
-        let sym = NSImage(systemSymbolName: "airpodspro", accessibilityDescription: nil)?
+        let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
             .withSymbolConfiguration(cfg)
         iconView.image = sym
 
@@ -1016,5 +1019,12 @@ enum MenuBarIcon {
         }
         image.isTemplate = true
         return image
+    }
+}
+
+/// SF Symbol for a headset row: AirPods Max get their own glyph, everything else the AirPods Pro one.
+enum HeadsetSymbol {
+    static func name(for device: BluetoothHeadsetDevice?) -> String {
+        device?.isAirPodsMax == true ? "airpodsmax" : "airpodspro"
     }
 }

@@ -2,7 +2,7 @@
 
 # Airband
 
-**[Download from Tangled Releases](https://tangled.org/kaeden.codes/airband/tags)** · macOS 26+ (Apple silicon) · AirPods Pro 2+ & AirPods 4
+**[Download from Tangled Releases](https://tangled.org/kaeden.codes/airband/tags)** · macOS 26+ (Apple silicon) · AirPods Pro 2+, AirPods 4 & AirPods Max 2
 
 Keep your AirPods sounding great when you use the microphone.
 
@@ -12,7 +12,7 @@ Normally on macOS, the moment any app opens your AirPods microphone (a call, voi
 
 ## How it works
 
-AirPods Pro 2 (and later) and AirPods 4 support Apple's Stereo HFP mode, which carries 48 kHz wideband stereo output alongside microphone input instead of falling back to 16 kHz mono or 24 kHz low-stereo SCO. Airband talks directly to Apple's `BTAudioHALPlugin` via its CoreAudio format selector (`btfo`) to keep supported AirPods in 48 kHz High Stereo whenever output audio is idle at handoff, waiting briefly for a playback pause if needed so macOS does not fall back to 24 kHz. With `Instant Mic (<100ms)` enabled, Airband also attaches a silent, zero-stream CoreAudio `IOProc` to the paired AirPods input device so the Bluetooth mic transport stays warm without recording or storing any audio. Across A2DP and Stereo HFP transitions, Airband snapshots your A2DP volume, writes explicit left and right channel levels so `bluetoothd` cannot blast cached HFP volume or skew stereo balance, and automatically releases High Stereo when your Mac sleeps or sits idle.
+AirPods Pro 2 (and later), AirPods 4, and AirPods Max 2 support Apple's Stereo HFP mode, which carries 48 kHz wideband stereo output alongside microphone input instead of falling back to 16 kHz mono or 24 kHz low-stereo SCO. Airband talks directly to Apple's `BTAudioHALPlugin` via its CoreAudio format selector (`btfo`) to keep supported AirPods in 48 kHz High Stereo whenever output audio is idle at handoff, waiting briefly for a playback pause if needed so macOS does not fall back to 24 kHz. With `Instant Mic (<100ms)` enabled, Airband also attaches a silent, zero-stream CoreAudio `IOProc` to the paired AirPods input device so the Bluetooth mic transport stays warm without recording or storing any audio. Across A2DP and Stereo HFP transitions, Airband snapshots your A2DP volume, writes explicit left and right channel levels so `bluetoothd` cannot blast cached HFP volume or skew stereo balance, and automatically releases High Stereo when your Mac sleeps or sits idle.
 
 ## Install
 
@@ -37,7 +37,7 @@ The top row switches Airband on or off and shows the current audio state. Below 
 
 - **Play/Pause stem press:** While Stereo HFP (`tsco`) is active, AirPods firmware remaps a single stem squeeze from media play/pause to call mute/unmute (playing its built-in chime). This happens in AirPods firmware rather than macOS and cannot be disabled over CoreAudio.
 - **Slightly lighter bass / sound signature:** While Stereo HFP (`tsco`) is active, AirPods firmware switches from A2DP media tuning to its bidirectional SCO DSP pipeline and macOS disables Spatial Audio (`spmd = 0`), which makes the low end sound slightly thinner than A2DP.
-- **Switching while audio is playing:** Apple's Bluetooth audio plugin only upgrades to 48 kHz High Stereo when output audio is idle at the moment Stereo HFP engages; if audio is playing, Airband waits for a brief pause before switching so it does not drop to 24 kHz.
+- **Switching while audio is playing:** Apple's Bluetooth audio plugin only upgrades to 48 kHz High Stereo when output audio is idle at the moment Stereo HFP engages; if audio is playing, Airband waits for a brief pause before switching so it does not drop to 24 kHz. A Safari tab with a web player (even paused) can keep audio output running after you quit Music; close the tab if the menu stays on `Pause audio for 48 kHz`.
 - **Bluetooth HID devices:** While a Bluetooth keyboard, mouse, trackpad, or game controller is connected, macOS blocks Stereo HFP (`shal = 0`), and some of these devices can also force the Bluetooth stack down to 16 kHz mono during SCO. Airband detects this, shows `Blocked by BT HID` with the connected device names in the menu, and switches back to High Stereo on its own once the device disconnects. Device names come from the IORegistry, so this needs no Bluetooth permission.
 
 ## Privacy, sandbox, and updates
