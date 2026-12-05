@@ -13,6 +13,7 @@ final class MockBluetoothAudioHardware: BluetoothAudioHardwareProviding, @unchec
     var hasStereoChannels: Bool = true
     var channelVolumes: [AudioObjectPropertyElement: Float] = [1: 0.6, 2: 0.6]
     var virtualMainVolume: Float = 0.6
+    var modelUID: String?
 
     var flipProfileAfterLeftWriteTo: UInt32?
     var failRightWriteWith: OSStatus = noErr
@@ -32,6 +33,7 @@ final class MockBluetoothAudioHardware: BluetoothAudioHardwareProviding, @unchec
     func transportType(_ deviceID: AudioDeviceID) -> UInt32? { kAudioDeviceTransportTypeBluetooth }
     func deviceName(_ deviceID: AudioDeviceID) -> String? { "Mock AirPods Pro" }
     func deviceUID(_ deviceID: AudioDeviceID) -> String? { "AA-BB-CC:output" }
+    func deviceModelUID(_ deviceID: AudioDeviceID) -> String? { lock.withLock { modelUID } }
     func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double { 48_000 }
     func streamCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int { 1 }
     func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID] { [101] }
@@ -148,6 +150,14 @@ final class AirbandTests: XCTestCase {
         XCTAssertEqual(BluetoothAudioProfile.fourCCString(BluetoothAudioProperty.currentAudioProfile), "avcp")
         XCTAssertEqual(BluetoothAudioProfile.fourCCString(BluetoothAudioProfile.a2dp.rawValue), "tacl")
         XCTAssertEqual(BluetoothAudioProfile.fourCCString(BluetoothAudioProfile.sco.rawValue), "tsco")
+    }
+
+    func testDiscoveryCarriesModelUID() {
+        let mock = MockBluetoothAudioHardware()
+        mock.modelUID = "202d 4c"
+        let found = mock.discoverBluetoothHeadsets()
+        XCTAssertEqual(found.first?.modelUID, "202d 4c")
+        XCTAssertEqual(found.first?.isAirPodsMax, true)
     }
 
     func testExplicitStereoChannelsPreferredToForceCenteredBalance() {

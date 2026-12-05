@@ -33,6 +33,7 @@ final class FakeHIDLister: BluetoothHIDDeviceListing, @unchecked Sendable {
 final class BluetoothHeadsetFlagTests: XCTestCase {
     private func headset(
         name: String = "AirPods Pro 3",
+        modelUID: String? = nil,
         shsp: Bool,
         shal: Bool?,
         shen: Bool,
@@ -44,6 +45,7 @@ final class BluetoothHeadsetFlagTests: XCTestCase {
             inputDeviceID: 2,
             name: name,
             outputUID: "\(name):output",
+            modelUID: modelUID,
             transportType: kAudioDeviceTransportTypeBluetooth,
             stereoHFPSupported: shsp,
             stereoHFPAllowed: shal,
@@ -69,6 +71,31 @@ final class BluetoothHeadsetFlagTests: XCTestCase {
         let d = headset(shsp: true, shal: true, shen: false)
         XCTAssertFalse(d.isBlockedByHID)
         XCTAssertTrue(d.canUseStereoHFP)
+    }
+
+    // AirPods Max 2 report shsp=1, shal=1 and, unlike AirPods Pro, shen=1 while still in A2DP.
+    func testAirPodsMax2FlagsAreUsable() {
+        let d = headset(name: "don’s AirPods Max 2", modelUID: "202d 4c", shsp: true, shal: true, shen: true)
+        XCTAssertTrue(d.canUseStereoHFP)
+        XCTAssertFalse(d.isBlockedByHID)
+        XCTAssertTrue(d.isAirPodsMax)
+    }
+
+    func testAirPodsMaxDetectionUsesProductIDThenName() {
+        // Renamed AirPods Max 2 are still recognized by product ID.
+        XCTAssertTrue(headset(name: "Studio Cans", modelUID: "202D 4c", shsp: true, shal: true, shen: true).isAirPodsMax)
+        // Unknown or missing model UID falls back to the name.
+        XCTAssertTrue(headset(name: "AirPods Max", modelUID: nil, shsp: true, shal: true, shen: true).isAirPodsMax)
+        XCTAssertFalse(headset(name: "AirPods Pro 3", modelUID: "2027 4c", shsp: true, shal: true, shen: false).isAirPodsMax)
+        XCTAssertFalse(headset(name: "Studio Cans", modelUID: nil, shsp: true, shal: true, shen: false).isAirPodsMax)
+    }
+
+    func testHeadsetSymbolMatchesModel() {
+        let max = headset(name: "AirPods Max 2", modelUID: "202d 4c", shsp: true, shal: true, shen: true)
+        let pro = headset(name: "AirPods Pro 3", shsp: true, shal: true, shen: false)
+        XCTAssertEqual(HeadsetSymbol.name(for: max), "airpodsmax")
+        XCTAssertEqual(HeadsetSymbol.name(for: pro), "airpodspro")
+        XCTAssertEqual(HeadsetSymbol.name(for: nil), "airpodspro")
     }
 
     func testMissingShalFallsBackToCapabilityFlags() {

@@ -27,6 +27,8 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
     private var allowed: Bool? = true
     private var shen = true
 
+    var name = "Test AirPods Pro"
+    var modelUID: String?
     var scoDelay: TimeInterval = 0.05
     var a2dpDelay: TimeInterval = 0.05
     var inputStopDelay: TimeInterval = 0.04
@@ -63,7 +65,7 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
         fireListeners()
     }
 
-    /// `'shen'` only mirrors whether the current HFP codec is stereo; it reads 0 in A2DP on real hardware.
+    /// `'shen'` only mirrors whether the current HFP codec is stereo: AirPods Pro read 0 in A2DP, AirPods Max 2 read 1.
     func setStereoHFPEnabledFlag(_ value: Bool) {
         lock.withLock { shen = value }
     }
@@ -104,7 +106,8 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
     }
 
     func transportType(_ deviceID: AudioDeviceID) -> UInt32? { touch("transportType"); return kAudioDeviceTransportTypeBluetooth }
-    func deviceName(_ deviceID: AudioDeviceID) -> String? { touch("deviceName"); return "Test AirPods Pro" }
+    func deviceName(_ deviceID: AudioDeviceID) -> String? { touch("deviceName"); return name }
+    func deviceModelUID(_ deviceID: AudioDeviceID) -> String? { touch("deviceModelUID"); return modelUID }
     func deviceUID(_ deviceID: AudioDeviceID) -> String? {
         touch("deviceUID")
         return deviceID == Self.outputID ? "TEST:output" : "TEST:input"
@@ -193,8 +196,9 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
             return [BluetoothHeadsetDevice(
                 outputDeviceID: Self.outputID,
                 inputDeviceID: Self.inputID,
-                name: "Test AirPods Pro",
+                name: name,
                 outputUID: "TEST:output",
+                modelUID: modelUID,
                 transportType: kAudioDeviceTransportTypeBluetooth,
                 stereoHFPSupported: true,
                 stereoHFPAllowed: allowed,
@@ -318,6 +322,27 @@ final class HighStereoTransitionTests: XCTestCase {
 
         hardware.setOutputRunning(false)
         waitUntil("auto-engages once playback pauses") { controller.state == .activeHighStereo }
+        XCTAssertEqual(hardware.btfoWrites, [1])
+        XCTAssertEqual(hardware.currentSampleRate, 48_000)
+        XCTAssertEqual(hardware.callsOnMainThread, [])
+    }
+
+    // AirPods Max 2: shen=1 in A2DP, and an idle Safari tab can keep output IO running until it's closed.
+    func testAirPodsMax2WaitsForOutputIdleThenEngages48k() {
+        hardware.name = "don’s AirPods Max 2"
+        hardware.modelUID = "202d 4c"
+        hardware.setStereoHFPEnabledFlag(true)
+        hardware.setOutputRunning(true)
+        let controller = makeController()
+        XCTAssertEqual(controller.selectedHeadset?.isAirPodsMax, true)
+        XCTAssertEqual(controller.selectedHeadset?.canUseStereoHFP, true)
+
+        controller.isEnabled = true
+        XCTAssertEqual(controller.state, .pendingAudioPause)
+        XCTAssertEqual(hardware.btfoWrites, [])
+
+        hardware.setOutputRunning(false)
+        waitUntil("engages once output IO stops") { controller.state == .activeHighStereo }
         XCTAssertEqual(hardware.btfoWrites, [1])
         XCTAssertEqual(hardware.currentSampleRate, 48_000)
         XCTAssertEqual(hardware.callsOnMainThread, [])
