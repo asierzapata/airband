@@ -33,9 +33,11 @@ The top row switches Airband on or off and shows the current audio state. Below 
 - `Idle Pause` releases High Stereo after a period of inactivity. It defaults to 10 minutes, with `Keep Active While Playing` on so active audio playback defers the pause.
 - `Options` has `Auto-enable on Connect`, `Pause on Sleep` (on by default), and `Pause on Screen Lock` (off by default, so locking your screen does not drop High Stereo unless you turn it on). It also holds `Show Rate in Menu Bar`, `Launch at Login`, opt-in update controls, and a `Diagnostics` submenu for device state and the event log.
 
-## Languages
+## Localization
 
-Airband includes native English, Turkish, and Simplified Chinese localization for menus, status messages, accessibility labels, and the microphone permission prompt. It follows the macOS language preference. To override the language for Airband, use **System Settings → General → Language & Region → Applications**, then relaunch the app.
+Airband is available in English, Turkish, and Simplified Chinese, and follows your macOS language setting. To pick a different language just for Airband, open **System Settings > General > Language & Region > Applications**, add Airband, and relaunch it.
+
+To add another language, copy `Sources/Airband/Resources/en.lproj` to a new `<locale>.lproj` folder, translate `Localizable.strings` and `InfoPlist.strings`, register the locale in `CFBundleLocalizations` in `Resources/Info.plist`, and run `swift test` to verify keys and format placeholders. Please only open a translation pull request for a language you speak natively, and review every string in context before submitting.
 
 ## Known limitations
 
