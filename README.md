@@ -35,7 +35,13 @@ The top row switches Airband on or off and shows the current audio state. Below 
 
 ## Localization
 
-Airband is available in English, Turkish, and Simplified Chinese, and follows your macOS language setting. To pick a different language just for Airband, open **System Settings > General > Language & Region > Applications**, add Airband, and relaunch it.
+Airband follows your macOS language setting and currently ships with:
+
+- English (`en`)
+- Turkish (`tr`)
+- Simplified Chinese (`zh-Hans`)
+
+To pick a different language just for Airband, open **System Settings > General > Language & Region > Applications**, add Airband, and relaunch it.
 
 To add another language, copy `Sources/Airband/Resources/en.lproj` to a new `<locale>.lproj` folder, translate `Localizable.strings` and `InfoPlist.strings`, register the locale in `CFBundleLocalizations` in `Resources/Info.plist`, and run `swift test` to verify keys and format placeholders. Please only open a translation pull request for a language you speak natively, and review every string in context before submitting.
 
