@@ -8,7 +8,15 @@ Keep your AirPods sounding great when you use the microphone.
 
 Normally on macOS, the moment any app opens your AirPods microphone (a call, voice chat, or dictation), your music and system audio drop into narrow mono call mode and the mic takes over a second to wake up. Airband sits in your menu bar and keeps your AirPods in full-range 48 kHz High Stereo while keeping the mic ready to start almost instantly.
 
+<<<<<<< HEAD
 <img src="Resources/diagram-audio-range.svg" alt="Without Airband Call Audio (narrow mono) versus With Airband High Stereo (full range stereo)" width="680" />
+=======
+<img src="Resources/screenshot.png" alt="Airband menu bar popover" width="320" />
+
+## How it works
+
+AirPods Pro 2 (and later), AirPods 4, and AirPods Max 2 support Apple's Stereo HFP mode, which carries 48 kHz wideband stereo output alongside microphone input instead of falling back to 16 kHz mono or 24 kHz low-stereo SCO. Airband talks directly to Apple's `BTAudioHALPlugin` via its CoreAudio format selector (`btfo`) to keep supported AirPods in 48 kHz High Stereo. If audio is playing at handoff it switches anyway, and only on Macs where that lands in 24 kHz does it wait for a playback pause instead. With `Instant Mic (<100ms)` enabled, Airband also attaches a silent, zero-stream CoreAudio `IOProc` to the paired AirPods input device so the Bluetooth mic transport stays warm without recording or storing any audio. Across A2DP and Stereo HFP transitions, Airband snapshots your A2DP volume, writes explicit left and right channel levels so `bluetoothd` cannot blast cached HFP volume or skew stereo balance, and automatically releases High Stereo when your Mac sleeps or sits idle.
+>>>>>>> 3cda9ba (Engage 48 kHz while audio plays; keep Instant Mic after a reconnect)
 
 ## Install
 
@@ -53,7 +61,7 @@ Toggle Airband on or off from the top row, check the connected headset and live 
 
 - **Play/Pause stem press:** While High Stereo is active, AirPods firmware remaps a single stem squeeze from play/pause to call mute/unmute.
 - **Sound signature & Spatial Audio:** While High Stereo is active, AirPods use their bidirectional audio pipeline and macOS turns off Spatial Audio, so sound tuning differs slightly from Normal Audio.
-- **Switching while audio is playing:** macOS only enters 48 kHz High Stereo when output audio is briefly idle; if audio is playing, Airband waits for a pause before switching. (A paused browser media tab can keep audio output open.)
+- **Switching while audio is playing:** On some Macs, macOS only upgrades to 48 kHz High Stereo when output audio is idle. Airband tries switching once while audio plays; if that lands in 24 kHz, it switches back and waits for a brief pause from then on. (A paused browser media tab can keep audio output open.)
 - **Bluetooth keyboards, mice, and controllers:** macOS blocks High Stereo while a Bluetooth input accessory is connected. Airband shows which accessory is blocking in the menu and Setup Guide, and re-enables automatically once it disconnects or is plugged in.
 
 ## Privacy & updates
