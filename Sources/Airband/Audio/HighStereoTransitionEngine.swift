@@ -36,7 +36,7 @@ struct HighStereoTimingConfig: Sendable {
 
 enum HighStereoEngageOutcome: Equatable, Sendable {
     /// btfo=1 was accepted. `reachedSCO` is false if 'avcp' never reported 'tsco' within the timeout.
-    case engaged(keeperHolding: Bool, reachedSCO: Bool)
+    case engaged(keeperHolding: Bool, reachedSCO: Bool, outputWasBusy: Bool)
     /// Output IO was running, so btfo=1 would land in 24 kHz Low Stereo. Nothing was sent.
     case outputBusy
     /// The device is already in 'tsco' (another app's mic session); BTAudioHALPlugin would ignore btfo=1.
@@ -87,9 +87,6 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         generationLock.withLock { latestGeneration == generation }
     }
 
-    /// - Parameter allowBusyOutput: Send btfo=1 even while output IO is running. Some macOS/AirPods
-    ///   combinations (macOS 26.2 + AirPods Pro 3) still land in 48 kHz High Stereo; the controller
-    ///   falls back to waiting for a pause if this one lands in 24 kHz Low Stereo.
     func engage(
         outputID: AudioDeviceID,
         inputID: AudioDeviceID,
@@ -179,7 +176,7 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         let profile = hardware.currentAudioProfile(outputID)
         if engagedOutputID == outputID && profile == BluetoothAudioProfile.sco.rawValue {
             let held = holdInput && inputID != 0 ? keeper.startHolding(inputDeviceID: inputID) : false
-            return .engaged(keeperHolding: held, reachedSCO: true)
+            return .engaged(keeperHolding: held, reachedSCO: true, outputWasBusy: false)
         }
 
         // BTAudioHALPlugin ignores btfo=1 while already in tsco ("HFPStereo HFP->HFP change format, ignore").
@@ -189,9 +186,8 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
 
         // BTUnifiedAudioDevice::SetFormat only sets mSCOFormatUpgradeStereo (48 kHz High Stereo)
         // when the virtual output device's IO count is 0. Otherwise SelectHFPCodec picks 24 kHz Low Stereo.
-        // Apps like Spotify and Electron helpers can hold output IO open indefinitely (even while paused),
-        // so waiting for idle may never finish; `allowBusyOutput` tries btfo=1 anyway.
-        if hardware.isRunningSomewhere(outputID) {
+        let outputWasBusy = hardware.isRunningSomewhere(outputID)
+        if outputWasBusy {
             guard allowBusyOutput else {
                 EventLog.shared.log("Output IO is running on device \(outputID); holding off btfo=1 to avoid 24 kHz Low Stereo")
                 return .outputBusy
@@ -224,7 +220,7 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
             EventLog.shared.log(
                 "Device \(outputID) didn't report 'tsco' within \(Int(timing.scoWaitTimeout * 1000))ms of btfo=1; deferring InputKeeper"
             )
-            return .engaged(keeperHolding: false, reachedSCO: false)
+            return .engaged(keeperHolding: false, reachedSCO: false, outputWasBusy: outputWasBusy)
         }
 
         // Idle entry: put the saved A2DP volume back now instead of leaving bluetoothd's cached HFP level.
@@ -234,7 +230,7 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         guard isCurrent(generation) else { return .cancelled }
 
         let held = holdInput && inputID != 0 ? keeper.startHolding(inputDeviceID: inputID) : false
-        return .engaged(keeperHolding: held, reachedSCO: true)
+        return .engaged(keeperHolding: held, reachedSCO: true, outputWasBusy: outputWasBusy)
     }
 
     private func performRelease(outputID: AudioDeviceID, inputID: AudioDeviceID, reason: String, waitForA2DP: Bool) {

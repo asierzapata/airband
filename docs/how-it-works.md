@@ -15,7 +15,9 @@ Airband talks directly to Apple's `BTAudioHALPlugin` through its CoreAudio prope
 
 ### Avoiding 24 kHz Low Stereo
 
-Apple's Bluetooth audio plugin only upgrades to 48 kHz High Stereo when output audio is idle at the moment `btfo = 1` is written. If audio is actively playing, writing `btfo = 1` lands in 24 kHz Low Stereo. Airband waits for a brief playback pause before engaging, and if it ever observes 24 kHz it cycles `btfo` once output goes idle to recover 48 kHz.
+On some macOS and AirPods combinations, Apple's Bluetooth audio plugin only upgrades to 48 kHz High Stereo when output audio is idle at the moment `btfo = 1` is written; writing `btfo = 1` while audio is playing lands in 24 kHz Low Stereo. On other Macs it lands in 48 kHz anyway, and apps like Spotify or Electron helpers can hold output IO open even while paused.
+
+Airband tries sending `btfo = 1` once even if output IO is running. If that attempt lands in 24 kHz, Airband releases once, remembers that headset UID for the session, and waits for a brief playback pause before engaging from then on. If a headset ever drops to 24 kHz later, Airband cycles `btfo` once output goes idle to recover 48 kHz.
 
 ### Volume and stereo balance protection
 
@@ -24,6 +26,8 @@ Across A2DP (`tacl`) and Stereo HFP (`tsco`) transitions, `bluetoothd` can push 
 ### Instant Mic (zero-stream `IOProc`)
 
 On standard macOS, opening the AirPods mic switches profiles from `tacl` to `tsco` on demand, adding roughly 1.2 seconds of startup delay. With **Instant Mic** enabled, Airband attaches a silent, zero-stream CoreAudio `IOProc` (`InputKeeper`) to the paired AirPods input device once `avcp` reaches `tsco`. That keeps the Bluetooth mic transport warm so dictation and calls start in under 100 ms without recording, storing audio, or lighting up the macOS orange microphone dot.
+
+After a Bluetooth reconnect, the AirPods output device can appear before the paired input device. Airband adopts the late-appearing input device ID automatically and starts `InputKeeper` once it registers (so closing a mic app later does not make `BTAudioHALPlugin` tear down and rebuild eSCO mid-playback).
 
 On release (`btfo = 0`), Airband stops `InputKeeper` and waits for input IO to drain before writing `btfo = 0` (otherwise `BTAudioHALPlugin` ignores the release), then waits for `avcp` to return to `tacl` before allowing any subsequent engage.
 
