@@ -169,8 +169,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             .withSymbolConfiguration(config) else {
             return nil
         }
-        let image = showUpdateDot ? MenuBarIcon.withUpdateDot(symbol) : symbol
-        image.isTemplate = true
+        let image = showUpdateDot ? MenuBarIcon.withUpdateDot(symbol) : MenuBarIcon.fullCanvasTemplate(symbol)
         image.accessibilityDescription = showUpdateDot ? L10n.text("Airband, update available") : "Airband"
         statusIconCache[key] = image
         return image
@@ -533,6 +532,8 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             isEnabled: canEnable,
             isBusy: controller.state.isTransitioning
         )
+        let subtitledItems = [prewarmMenuItem, contextualMenuItem].compactMap { $0 }
+        let oldSubtitles = subtitledItems.map(\.subtitle)
         if let item = prewarmMenuItem {
             configurePrewarmItem(item)
         }
@@ -541,6 +542,12 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         }
         if let item = hidWarningMenuItem {
             configureHIDWarningItem(item)
+        }
+        // With hidden items above it, an open NSMenu re-measures the wrong row when a subtitle
+        // changes, so the rows overflow and clip Quit. Re-showing the row makes it measure that row.
+        for (item, oldSubtitle) in zip(subtitledItems, oldSubtitles) where item.subtitle != oldSubtitle && !item.isHidden {
+            item.isHidden = true
+            item.isHidden = false
         }
 
         if let device = controller.selectedHeadset {
@@ -816,6 +823,7 @@ private final class MenuHeaderView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: NSRect(x: 0, y: 0, width: 340, height: 44))
+        autoresizingMask = [.width]
         setup()
     }
 
@@ -909,6 +917,7 @@ private final class MenuDeviceRowView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: NSRect(x: 0, y: 0, width: 340, height: 46))
+        autoresizingMask = [.width]
         setup()
     }
 
@@ -990,17 +999,19 @@ private final class MenuDeviceRowView: NSView {
     }
 }
 
-// MARK: - Menu Bar Icon Update Dot
-
 enum MenuBarIcon {
+    /// NSStatusBarButton sizes itself from a raw symbol's cap-height alignment rect, which
+    /// grows the button past the menu bar and clips the top and bottom of waveform.circle.fill.
+    static func fullCanvasTemplate(_ symbol: NSImage) -> NSImage {
+        draw(symbol) { _ in }
+    }
+
     /// Returns `symbol` with a small dot in the top-right corner, set off from
     /// the glyph by a transparent ring so it reads at 16pt in light and dark
     /// menu bars. The result is a template image like the input.
     static func withUpdateDot(_ symbol: NSImage, dotDiameter: CGFloat = 5.5, ringWidth: CGFloat = 1.5) -> NSImage {
-        let size = symbol.size
-        let image = NSImage(size: size, flipped: false) { rect in
-            symbol.draw(in: rect)
-            guard let ctx = NSGraphicsContext.current else { return true }
+        draw(symbol) { rect in
+            guard let ctx = NSGraphicsContext.current else { return }
 
             let dot = NSRect(
                 x: rect.maxX - dotDiameter,
@@ -1016,6 +1027,13 @@ enum MenuBarIcon {
 
             NSColor.black.setFill()
             NSBezierPath(ovalIn: dot).fill()
+        }
+    }
+
+    private static func draw(_ symbol: NSImage, overlay: @escaping (NSRect) -> Void) -> NSImage {
+        let image = NSImage(size: symbol.size, flipped: false) { rect in
+            symbol.draw(in: rect)
+            overlay(rect)
             return true
         }
         image.isTemplate = true
