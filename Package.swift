@@ -5,7 +5,7 @@ let package = Package(
     name: "Airband",
     defaultLocalization: "en",
     platforms: [
-        .macOS(.v26)
+        .macOS(.v15)
     ],
     products: [
         .executable(name: "Airband", targets: ["Airband"])

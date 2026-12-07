@@ -2,7 +2,7 @@
 
 # Airband
 
-**[Download from Tangled Releases](https://tangled.org/kaeden.codes/airband/tags)** · macOS 26+ (Apple silicon) · AirPods Pro 2+, AirPods 4 & AirPods Max 2
+**[Download from Tangled Releases](https://tangled.org/kaeden.codes/airband/tags)** · macOS 15+ (Apple silicon) · AirPods Pro 2+, AirPods 4 & AirPods Max 2
 
 Keep your AirPods sounding great when you use the microphone.
 
