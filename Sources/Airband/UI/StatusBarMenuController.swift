@@ -11,8 +11,8 @@ import Foundation
 final class StatusBarMenuController: NSObject, NSMenuDelegate {
     private let controller: AirbandController
     private let updater: Updater
-    private let statusItem: NSStatusItem
-    private let menu = NSMenu()
+    let statusItem: NSStatusItem
+    let menu = NSMenu()
 
     // Created lazily while the menu is open and released once it closes so idle footprint stays minimal.
     private var headerView: MenuHeaderView?
