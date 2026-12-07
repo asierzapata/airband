@@ -60,9 +60,9 @@ swift scripts/battery-logger.swift
 
 It logs Bluetooth profile (`avcp`), sample rate, `shsp`/`shal`/`shen`, media playback state, mic state, volume, listening mode (`lstm`), AirPods L/R/Case battery percentage, and Mac battery percentage to CSV.
 
-### Reference idle benchmark (AirPods Pro 2, ANC)
+### Reference idle benchmark (AirPods Pro 3, ANC)
 
-Controlled same-session idle run on AirPods Pro 2 (`75% -> 51%` battery, ANC active throughout, no background playback, 60 s polling):
+Controlled same-session idle run on AirPods Pro 3 (`75% -> 51%` battery, ANC active throughout, no background playback, 60 s polling):
 
 | Mode | Duration | OLS Drain (Avg) | Implied Idle Life | Delta vs Normal Audio |
 |---|---:|---:|---:|---:|

@@ -31,9 +31,9 @@ With **Instant Mic** enabled, Airband keeps the Bluetooth mic transport warm whi
 
 ## Battery & modes
 
-Staying permanently in High Stereo uses more idle radio power than Normal Audio, while Instant Mic adds virtually no extra drain on top of High Stereo. In a controlled idle benchmark on AirPods Pro 2 with ANC:
+Staying permanently in High Stereo uses more idle radio power than Normal Audio, while Instant Mic adds virtually no extra drain on top of High Stereo. In a controlled idle benchmark on AirPods Pro 3 with ANC:
 
-<img src="Resources/diagram-battery.svg" alt="Idle battery drain on AirPods Pro 2 with ANC: Normal Audio 9.7%/hr, High Stereo 14.0%/hr, High Stereo plus Instant Mic 13.6%/hr" width="680" />
+<img src="Resources/diagram-battery.svg" alt="Idle battery drain on AirPods Pro 3 with ANC: Normal Audio 9.7%/hr, High Stereo 14.0%/hr, High Stereo plus Instant Mic 13.6%/hr" width="680" />
 
 Those numbers compare holding High Stereo continuously against Normal Audio. In everyday use, Airband does not keep your AirPods pinned in High Stereo all day: by default it automatically returns to Normal Audio whenever you step away or your Mac sleeps, and **Battery Saver** returns to Normal Audio after you finish using the mic. Actual runtime varies by AirPods model, ANC mode, and playback.
 
