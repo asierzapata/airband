@@ -70,6 +70,31 @@ final class StatusBarMenuTests: XCTestCase {
         assertIconFits(button, "active with update dot")
     }
 
+    func testStatusBarButtonClearsHighlightAndCanReopenAfterClosing() throws {
+        let controller = makeController()
+        let ui = StatusBarMenuController(
+            controller: controller,
+            updater: Updater(driver: driver, startSparkle: false)
+        )
+        addTeardownBlock { NSStatusBar.system.removeStatusItem(ui.statusItem) }
+        let button = try XCTUnwrap(ui.statusItem.button)
+
+        button.highlight(true)
+        whileOpen(ui.menu) {
+            XCTAssertGreaterThan(ui.menu.items.count, 1)
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertFalse(button.isHighlighted)
+        XCTAssertEqual(button.state, .off)
+        XCTAssertGreaterThanOrEqual(ui.menu.items.count, 1, "closed menu should remain non-empty for reopening")
+
+        // Second open must rebuild cleanly via menuNeedsUpdate / menuWillOpen
+        whileOpen(ui.menu) { [self] in
+            self.assertCustomRowsFillMenu(ui.menu)
+        }
+        XCTAssertFalse(button.isHighlighted)
+    }
+
     private func makeController() -> AirbandController {
         let suite = "AirbandMenuTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

@@ -53,21 +53,43 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
         bindController()
         updateStatusBarButton()
+        releaseClosedMenuResources()
         scheduleMemoryPressureRelief(after: 2.0)
     }
 
     // MARK: - NSMenuDelegate
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard !isMenuOpen else { return }
+        menuTeardownWorkItem?.cancel()
+        menuTeardownWorkItem = nil
+        rebuildMenu()
+    }
 
     func menuWillOpen(_ menu: NSMenu) {
         menuTeardownWorkItem?.cancel()
         menuTeardownWorkItem = nil
         isMenuOpen = true
         controller.refreshDevices()
-        rebuildMenu()
+        if headerView == nil || menu.items.count <= 1 {
+            rebuildMenu()
+        } else {
+            syncLiveHeaderAndDeviceViews()
+        }
     }
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
+        headerView?.window?.resignKey()
+        clearStatusButtonHighlight()
+        // Clear again on the next turn in case AppKit's action dispatch or window activation
+        // finishes after menuDidClose and leaves the status bar capsule stuck highlighted.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.isMenuOpen else { return }
+                self.clearStatusButtonHighlight()
+            }
+        }
         // Wait until menu fade-out and any clicked NSMenuItem action dispatch finish before tearing down.
         menuTeardownWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -79,15 +101,28 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
 
+    private func clearStatusButtonHighlight() {
+        guard let button = statusItem.button else { return }
+        button.highlight(false)
+        button.state = .off
+        button.isHighlighted = false
+    }
+
     private func releaseClosedMenuResources() {
         guard !isMenuOpen else { return }
+        headerView?.window?.resignKey()
         menu.removeAllItems()
+        // Keep one lightweight item so statusItem.menu is never empty while closed; menuNeedsUpdate rebuilds on open.
+        let quitItem = NSMenuItem(title: L10n.text("Quit Airband"), action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
         headerView = nil
         deviceRowView = nil
         updateMenuItem = nil
         prewarmMenuItem = nil
         contextualMenuItem = nil
         hidWarningMenuItem = nil
+        clearStatusButtonHighlight()
         scheduleMemoryPressureRelief(after: 0.5)
     }
 
@@ -914,8 +949,12 @@ private final class MenuHeaderView: NSView {
     }
 
     // NSMenu's popup window is never key in an accessory app, so NSSwitch draws in inactive gray.
-    // Making it key as the view moves in lets the switch use the accent color, without activating the app.
+    // Making it key as the view moves in lets the switch use the accent color, without activating the app;
+    // resigning when detached avoids leaving AppKit's status bar tracking stuck after close.
     override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            window?.resignKey()
+        }
         super.viewWillMove(toWindow: newWindow)
         newWindow?.becomeKey()
     }
