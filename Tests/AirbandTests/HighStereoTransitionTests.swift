@@ -29,6 +29,8 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
 
     var name = "Test AirPods Pro"
     var modelUID: String?
+    var isConnected = true
+    var isStereoHFPSupported = true
     var scoDelay: TimeInterval = 0.05
     var a2dpDelay: TimeInterval = 0.05
     var inputStopDelay: TimeInterval = 0.04
@@ -193,6 +195,7 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
         }
         return lock.withLock {
             discoveryCount += 1
+            guard isConnected else { return [] }
             return [BluetoothHeadsetDevice(
                 outputDeviceID: Self.outputID,
                 inputDeviceID: Self.inputID,
@@ -200,10 +203,10 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
                 outputUID: "TEST:output",
                 modelUID: modelUID,
                 transportType: kAudioDeviceTransportTypeBluetooth,
-                stereoHFPSupported: true,
+                stereoHFPSupported: isStereoHFPSupported,
                 stereoHFPAllowed: allowed,
                 stereoHFPEnabled: shen,
-                formatSettable: true,
+                formatSettable: isStereoHFPSupported,
                 currentProfileRaw: profile.rawValue,
                 nominalSampleRate: sampleRate,
                 isOutputRunning: outputRunning,

@@ -213,6 +213,9 @@ protocol BluetoothAudioHardwareProviding: AnyObject, Sendable {
     func deviceUID(_ deviceID: AudioDeviceID) -> String?
     /// `kAudioDevicePropertyModelUID`; fakes that don't care get `nil` from the default below.
     func deviceModelUID(_ deviceID: AudioDeviceID) -> String?
+    /// True if any process other than `excludingPID` (and CoreSpeech) is actively running audio input.
+    /// Blocking CoreAudio XPC; never call on the main thread.
+    func isExternalMicActive(excludingPID: pid_t) -> Bool
     func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double
     func streamCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int
     func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID]
@@ -358,6 +361,50 @@ final class CoreAudioBluetoothHardware: BluetoothAudioHardwareProviding, @unchec
     func deviceModelUID(_ deviceID: AudioDeviceID) -> String? {
         guard deviceID != 0 else { return nil }
         return getCFStringProperty(objectID: deviceID, selector: kAudioDevicePropertyModelUID)
+    }
+
+    func isExternalMicActive(excludingPID: pid_t) -> Bool {
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &size
+        ) == noErr, size > 0 else {
+            return false
+        }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var processIDs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &size, &processIDs
+        ) == noErr else {
+            return false
+        }
+
+        for procID in processIDs where procID != 0 {
+            guard getUInt32Property(objectID: procID, selector: kAudioProcessPropertyIsRunningInput) == 1 else {
+                continue
+            }
+            var pidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            if AudioObjectGetPropertyData(procID, &pidAddr, 0, nil, &pidSize, &pid) == noErr,
+               pid == excludingPID {
+                continue
+            }
+            if let bundleID = getCFStringProperty(objectID: procID, selector: kAudioProcessPropertyBundleID),
+               bundleID == "com.apple.CoreSpeech" {
+                continue
+            }
+            return true
+        }
+        return false
     }
 
     func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double {
@@ -630,6 +677,7 @@ final class CoreAudioBluetoothHardware: BluetoothAudioHardwareProviding, @unchec
 
 extension BluetoothAudioHardwareProviding {
     func deviceModelUID(_ deviceID: AudioDeviceID) -> String? { nil }
+    func isExternalMicActive(excludingPID: pid_t) -> Bool { false }
 
     // MARK: - Device Discovery
 

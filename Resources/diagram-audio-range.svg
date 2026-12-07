@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 176" width="680" height="176" role="img" aria-label="Frequency range comparison: Without Airband Call Audio (narrow mono cutoff) versus With Airband High Stereo (full range stereo)">
+  <defs>
+    <linearGradient id="monoFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#a1a1a6" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#a1a1a6" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="stereoLeftFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0a84ff" stop-opacity="0.36"/>
+      <stop offset="100%" stop-color="#0a84ff" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="stereoRightFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#52c2ff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#52c2ff" stop-opacity="0.01"/>
+    </linearGradient>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Helvetica Neue', system-ui, sans-serif; }
+    </style>
+  </defs>
+
+  <!-- Left Card: Without Airband · Call Audio -->
+  <g transform="translate(2, 2)">
+    <rect x="0" y="0" width="330" height="172" rx="14" fill="#252629" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1"/>
+
+    <text x="18" y="30" class="f" font-size="14" font-weight="600" fill="#a1a1a6">Without Airband</text>
+    <text x="312" y="30" class="f" font-size="13" font-weight="600" fill="#8e8e93" text-anchor="end">Call Audio</text>
+
+    <!-- Spectrum Plot Area: x=18..312 (w=294), baseline y=130, peak y=62 (height=68) -->
+    <g transform="translate(18, 52)">
+      <!-- Full-width baseline -->
+      <line x1="0" y1="78" x2="294" y2="78" stroke="#ffffff" stroke-opacity="0.15" stroke-width="1"/>
+
+      <!-- Narrow band-limited mono curve (same peak height y=18, cuts off sharply at x=108) -->
+      <path d="M 0 78 L 0 76.5 C 12 76.5, 24 44, 42 25 C 54 13, 72 13, 84 26 C 95 38, 102 68, 110 78 Z" fill="url(#monoFill)"/>
+      <path d="M 0 76.5 C 12 76.5, 24 44, 42 25 C 54 13, 72 13, 84 26 C 95 38, 102 68, 110 78" fill="none" stroke="#8e8e93" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- Dashed brick-wall cutoff line -->
+      <line x1="109.5" y1="6" x2="109.5" y2="78" stroke="#8e8e93" stroke-opacity="0.40" stroke-width="1.2" stroke-dasharray="3 3.5"/>
+    </g>
+
+    <text x="18" y="154" class="f" font-size="12" font-weight="500" fill="#98989d">Narrow · Mono</text>
+  </g>
+
+  <!-- Right Card: With Airband · High Stereo -->
+  <g transform="translate(348, 2)">
+    <rect x="0" y="0" width="330" height="172" rx="14" fill="#182538" stroke="#0a84ff" stroke-opacity="0.58" stroke-width="1.25"/>
+
+    <text x="18" y="30" class="f" font-size="14" font-weight="600" fill="#f5f5f7">With Airband</text>
+    <text x="312" y="30" class="f" font-size="13" font-weight="600" fill="#0a84ff" text-anchor="end">High Stereo</text>
+
+    <!-- Spectrum Plot Area: x=18..312 (w=294), baseline y=78, same peak height y=18 -->
+    <g transform="translate(18, 52)">
+      <!-- Full-width baseline -->
+      <line x1="0" y1="78" x2="294" y2="78" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1"/>
+
+      <!-- Right Stereo Channel (cyan, subtly offset) -->
+      <path d="M 0 78 L 0 75 C 24 52, 52 22, 86 19 C 118 16, 140 31, 168 29 C 194 27, 212 15, 240 22 C 266 28, 282 54, 294 75 L 294 78 Z" fill="url(#stereoRightFill)"/>
+      <path d="M 0 75 C 24 52, 52 22, 86 19 C 118 16, 140 31, 168 29 C 194 27, 212 15, 240 22 C 266 28, 282 54, 294 75" fill="none" stroke="#52c2ff" stroke-opacity="0.80" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- Left Stereo Channel (accent blue, same peak height as left card) -->
+      <path d="M 0 78 L 0 75 C 18 46, 36 16, 68 15 C 96 14, 114 27, 142 23 C 170 19, 196 24, 224 21 C 254 18, 276 42, 294 75 L 294 78 Z" fill="url(#stereoLeftFill)"/>
+      <path d="M 0 75 C 18 46, 36 16, 68 15 C 96 14, 114 27, 142 23 C 170 19, 196 24, 224 21 C 254 18, 276 42, 294 75" fill="none" stroke="#0a84ff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <text x="18" y="154" class="f" font-size="12" font-weight="500" fill="#a1a1a6">Full range · Stereo</text>
+  </g>
+</svg>

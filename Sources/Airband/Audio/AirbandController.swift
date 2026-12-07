@@ -79,10 +79,84 @@ enum IdleTimeoutOption: Int, CaseIterable, Identifiable {
     }
 }
 
+enum IdlePauseMode: String, CaseIterable, Identifiable {
+    case off
+    case userActivity
+    case micActivity
+
+    var id: String { rawValue }
+}
+
+enum AirbandPreset: String, CaseIterable, Identifiable {
+    case balanced
+    case alwaysReady
+    case batterySaver
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .balanced: return L10n.text("Balanced")
+        case .alwaysReady: return L10n.text("Always Ready")
+        case .batterySaver: return L10n.text("Battery Saver")
+        }
+    }
+
+    var menuSubtitle: String {
+        switch self {
+        case .balanced: return L10n.text("Pause after 10 min away")
+        case .alwaysReady: return L10n.text("Stay active while awake")
+        case .batterySaver: return L10n.text("Pause 15 min after mic use")
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .balanced:
+            return L10n.text("Ready at your desk. Switches back to Normal Audio after 10 min away or on sleep.")
+        case .alwaysReady:
+            return L10n.text("Stays in High Stereo whenever your Mac is awake. Never a cold start.")
+        case .batterySaver:
+            return L10n.text("Returns to Normal Audio 15 min after mic use. First wake takes ~1 s, then <100 ms while active.")
+        }
+    }
+
+    var tradeoff: String {
+        switch self {
+        case .balanced:
+            return L10n.text("Good idle battery · <100 ms mic at desk")
+        case .alwaysReady:
+            return L10n.text("Lower idle battery · High Stereo · stem squeeze mutes")
+        case .batterySaver:
+            return L10n.text("Best idle battery · Normal Audio · first mic wake ~1 s")
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .balanced: return "slider.horizontal.3"
+        case .alwaysReady: return "bolt.fill"
+        case .batterySaver: return "leaf.fill"
+        }
+    }
+}
+
 @MainActor
 final class AirbandController {
     var onStateChange: (() -> Void)?
+    private var stateObservers: [UUID: () -> Void] = [:]
     private var pendingStateNotification = false
+
+    @discardableResult
+    func addStateObserver(_ observer: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        stateObservers[id] = observer
+        return id
+    }
+
+    func removeStateObserver(_ id: UUID) {
+        stateObservers.removeValue(forKey: id)
+    }
 
     private(set) var headsets: [BluetoothHeadsetDevice] = [] {
         didSet { if headsets != oldValue { notifyStateChange() } }
@@ -154,14 +228,112 @@ final class AirbandController {
     var deferReleaseWhilePlaying: Bool {
         didSet {
             defaults.set(deferReleaseWhilePlaying, forKey: Keys.deferReleaseWhilePlaying)
+            if deferReleaseWhilePlaying != oldValue { notifyStateChange() }
         }
     }
 
     var idleTimeout: IdleTimeoutOption {
         didSet {
             defaults.set(idleTimeout.rawValue, forKey: Keys.idleTimeout)
+            if idleTimeout != oldValue {
+                if idleTimeout == .never {
+                    if idlePauseMode == .userActivity {
+                        idlePauseMode = .off
+                    }
+                } else if idlePauseMode == .off {
+                    idlePauseMode = .userActivity
+                }
+                notifyStateChange()
+            }
         }
     }
+
+    var idlePauseMode: IdlePauseMode {
+        didSet {
+            defaults.set(idlePauseMode.rawValue, forKey: Keys.idlePauseMode)
+            if idlePauseMode != oldValue {
+                pendingMicIdleRelease = false
+                if idlePauseMode == .micActivity {
+                    lastExternalMicActivityDate = Date()
+                }
+                if idlePauseMode == .off && isIdlePaused {
+                    isIdlePaused = false
+                    idlePauseReason = "Idle"
+                    refreshDevices()
+                }
+                notifyStateChange()
+            }
+        }
+    }
+
+    /// Post-mic keepalive window (minutes) used in `.micActivity` (Battery Saver) mode.
+    var micIdleTimeoutMinutes: Int {
+        didSet {
+            defaults.set(micIdleTimeoutMinutes, forKey: Keys.micIdleTimeoutMinutes)
+            if micIdleTimeoutMinutes != oldValue { notifyStateChange() }
+        }
+    }
+
+    /// Maximum time `Keep Active While Playing` defers an idle release before assuming a stuck silent stream.
+    static let maxPlayingDeferralSeconds: TimeInterval = 30 * 60
+
+    var activePreset: AirbandPreset? {
+        guard pauseOnSleep, !pauseOnScreenLock, prewarmMic else { return nil }
+        switch idlePauseMode {
+        case .off:
+            return idleTimeout == .never ? .alwaysReady : nil
+        case .userActivity:
+            return (idleTimeout == .tenMinutes && deferReleaseWhilePlaying) ? .balanced : nil
+        case .micActivity:
+            return (micIdleTimeoutMinutes == 15 && deferReleaseWhilePlaying) ? .batterySaver : nil
+        }
+    }
+
+    var activePresetLabel: String {
+        activePreset?.title ?? L10n.text("Custom")
+    }
+
+    func applyPreset(_ preset: AirbandPreset) {
+        isIdlePaused = false
+        idlePauseReason = "Idle"
+        pendingMicIdleRelease = false
+        pauseOnSleep = true
+        pauseOnScreenLock = false
+        prewarmMic = true
+
+        switch preset {
+        case .balanced:
+            idlePauseMode = .userActivity
+            idleTimeout = .tenMinutes
+            deferReleaseWhilePlaying = true
+        case .alwaysReady:
+            idlePauseMode = .off
+            idleTimeout = .never
+            deferReleaseWhilePlaying = true
+        case .batterySaver:
+            idlePauseMode = .micActivity
+            idleTimeout = .tenMinutes
+            micIdleTimeoutMinutes = 15
+            deferReleaseWhilePlaying = true
+            lastExternalMicActivityDate = Date()
+        }
+        EventLog.shared.log("Applied preset: \(preset.rawValue)")
+        notifyStateChange()
+        if isEnabled {
+            refreshDevices()
+        }
+    }
+
+    var hasCompletedOnboarding: Bool {
+        get { defaults.bool(forKey: Keys.hasCompletedOnboarding) }
+        set {
+            defaults.set(newValue, forKey: Keys.hasCompletedOnboarding)
+            notifyStateChange()
+        }
+    }
+
+    /// True on fresh installs (no prior Airband preferences saved). Existing users aren't interrupted on upgrade.
+    let shouldShowOnboardingOnLaunch: Bool
 
     var showMenuBarBadge: Bool {
         didSet {
@@ -178,7 +350,7 @@ final class AirbandController {
     }
 
     private func notifyStateChange() {
-        guard onStateChange != nil, !pendingStateNotification else { return }
+        guard (onStateChange != nil || !stateObservers.isEmpty), !pendingStateNotification else { return }
         pendingStateNotification = true
         // DispatchQueue.main fires during .eventTracking too, so live menu rows still update while open.
         DispatchQueue.main.async { [weak self] in
@@ -186,6 +358,9 @@ final class AirbandController {
                 guard let self else { return }
                 self.pendingStateNotification = false
                 self.onStateChange?()
+                for observer in self.stateObservers.values {
+                    observer()
+                }
             }
         }
     }
@@ -198,6 +373,9 @@ final class AirbandController {
         static let pauseOnScreenLock = "Airband.pauseOnScreenLock"
         static let deferReleaseWhilePlaying = "Airband.deferReleaseWhilePlaying"
         static let idleTimeout = "Airband.idleTimeout"
+        static let idlePauseMode = "Airband.idlePauseMode"
+        static let micIdleTimeoutMinutes = "Airband.micIdleTimeoutMinutes"
+        static let hasCompletedOnboarding = "Airband.hasCompletedOnboarding"
         static let showMenuBarBadge = "Airband.showMenuBarBadge"
         static let selectedOutputUID = "Airband.selectedOutputUID"
     }
@@ -236,6 +414,10 @@ final class AirbandController {
     private var isScreenLocked = false
     private var isSleeping = false
     private var isIdlePaused = false
+    private var idlePauseReason = "Idle"
+    private var lastExternalMicActivityDate = Date()
+    private var pendingMicIdleRelease = false
+    private var lastKnownExternalMicActive = false
 
     private var idleTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -262,16 +444,24 @@ final class AirbandController {
         hidLister: BluetoothHIDDeviceListing = IORegistryBluetoothHIDLister(),
         hidRefreshInterval: TimeInterval = 15
     ) {
-        defaults.register(defaults: [
-            Keys.isEnabled: false,
-            Keys.prewarmMic: true,
-            Keys.autoEnableOnConnect: false,
-            Keys.pauseOnSleep: true,
-            Keys.pauseOnScreenLock: false,
-            Keys.deferReleaseWhilePlaying: true,
-            Keys.idleTimeout: IdleTimeoutOption.tenMinutes.rawValue,
-            Keys.showMenuBarBadge: false
-        ])
+        let hadExistingPrefs = [
+            Keys.isEnabled,
+            Keys.prewarmMic,
+            Keys.autoEnableOnConnect,
+            Keys.pauseOnSleep,
+            Keys.pauseOnScreenLock,
+            Keys.deferReleaseWhilePlaying,
+            Keys.idleTimeout,
+            Keys.idlePauseMode,
+            Keys.selectedOutputUID
+        ].contains { defaults.object(forKey: $0) != nil }
+
+        func boolPref(_ key: String, default fallback: Bool) -> Bool {
+            (defaults.object(forKey: key) as? Bool) ?? fallback
+        }
+        func intPref(_ key: String, default fallback: Int) -> Int {
+            (defaults.object(forKey: key) as? Int) ?? fallback
+        }
 
         self.defaults = defaults
         self.hardware = hardware
@@ -281,14 +471,33 @@ final class AirbandController {
         self.hidLister = hidLister
         self.hidRefreshInterval = hidRefreshInterval
 
-        self.isEnabled = defaults.bool(forKey: Keys.isEnabled)
-        self.prewarmMic = defaults.bool(forKey: Keys.prewarmMic)
-        self.autoEnableOnConnect = defaults.bool(forKey: Keys.autoEnableOnConnect)
-        self.pauseOnSleep = defaults.bool(forKey: Keys.pauseOnSleep)
-        self.pauseOnScreenLock = defaults.bool(forKey: Keys.pauseOnScreenLock)
-        self.deferReleaseWhilePlaying = defaults.bool(forKey: Keys.deferReleaseWhilePlaying)
-        self.idleTimeout = IdleTimeoutOption(rawValue: defaults.integer(forKey: Keys.idleTimeout)) ?? .tenMinutes
-        self.showMenuBarBadge = defaults.bool(forKey: Keys.showMenuBarBadge)
+        let loadedIdleTimeout = IdleTimeoutOption(rawValue: intPref(Keys.idleTimeout, default: IdleTimeoutOption.tenMinutes.rawValue)) ?? .tenMinutes
+        let loadedIdleMode: IdlePauseMode
+        if let rawMode = defaults.string(forKey: Keys.idlePauseMode),
+           let parsed = IdlePauseMode(rawValue: rawMode) {
+            loadedIdleMode = parsed
+        } else {
+            loadedIdleMode = loadedIdleTimeout == .never ? .off : .userActivity
+        }
+
+        let completedFlag = defaults.object(forKey: Keys.hasCompletedOnboarding) as? Bool
+        if completedFlag == nil && hadExistingPrefs {
+            defaults.set(true, forKey: Keys.hasCompletedOnboarding)
+            self.shouldShowOnboardingOnLaunch = false
+        } else {
+            self.shouldShowOnboardingOnLaunch = !(completedFlag ?? false)
+        }
+
+        self.isEnabled = boolPref(Keys.isEnabled, default: false)
+        self.prewarmMic = boolPref(Keys.prewarmMic, default: true)
+        self.autoEnableOnConnect = boolPref(Keys.autoEnableOnConnect, default: false)
+        self.pauseOnSleep = boolPref(Keys.pauseOnSleep, default: true)
+        self.pauseOnScreenLock = boolPref(Keys.pauseOnScreenLock, default: false)
+        self.deferReleaseWhilePlaying = boolPref(Keys.deferReleaseWhilePlaying, default: true)
+        self.idleTimeout = loadedIdleTimeout
+        self.idlePauseMode = loadedIdleMode
+        self.micIdleTimeoutMinutes = max(1, intPref(Keys.micIdleTimeoutMinutes, default: 15))
+        self.showMenuBarBadge = boolPref(Keys.showMenuBarBadge, default: false)
         self.selectedOutputUID = defaults.string(forKey: Keys.selectedOutputUID)
 
         let hwQueue = Self.makeHardwareQueue()
@@ -354,6 +563,9 @@ final class AirbandController {
         self.pauseOnScreenLock = false
         self.deferReleaseWhilePlaying = true
         self.idleTimeout = .tenMinutes
+        self.idlePauseMode = .userActivity
+        self.micIdleTimeoutMinutes = 15
+        self.shouldShowOnboardingOnLaunch = false
         self.showMenuBarBadge = false
         self.selectedOutputUID = previewHeadset?.outputUID
         let hwQueue = Self.makeHardwareQueue()
@@ -368,7 +580,7 @@ final class AirbandController {
             queue: hwQueue
         )
         self.listenerRegistry = DeviceListenerRegistry(hardware: hardware, listenerQueue: Self.makeListenerQueue())
-        self.launchAtLogin = true
+        self.launchAtLogin = false
         self.headsets = previewHeadset.map { [$0] } ?? []
         self.selectedHeadset = previewHeadset
         self.state = previewState
@@ -376,6 +588,10 @@ final class AirbandController {
     }
 
     // MARK: - Public Actions
+
+    func refreshMicrophoneAuthorizationStatus() {
+        micAuthStatus = micAuthorization()
+    }
 
     func requestMicrophonePermission() {
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
@@ -443,15 +659,18 @@ final class AirbandController {
         let hw = hardware
         let registry = listenerRegistry
         let preferredUID = selectedOutputUID
+        let checkExternalMic = (idlePauseMode == .micActivity)
+        let ownPID = getpid()
         discoveryQueue.async { [weak self] in
-            let discovered = autoreleasepool {
+            let (discovered, externalMic): ([BluetoothHeadsetDevice], Bool) = autoreleasepool {
                 let found = hw.discoverBluetoothHeadsets()
                 registry.observe(Self.resolveSelection(in: found, preferredUID: preferredUID))
-                return found
+                let micBusy = checkExternalMic ? hw.isExternalMicActive(excludingPID: ownPID) : false
+                return (found, micBusy)
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.finishDiscovery(discovered)
+                    self?.finishDiscovery(discovered, externalMicActive: externalMic)
                 }
             }
         }
@@ -467,8 +686,9 @@ final class AirbandController {
         return discovered.first
     }
 
-    private func finishDiscovery(_ discovered: [BluetoothHeadsetDevice]) {
+    private func finishDiscovery(_ discovered: [BluetoothHeadsetDevice], externalMicActive: Bool) {
         discoveryInFlight = false
+        lastKnownExternalMicActive = externalMicActive
         applyDiscovery(discovered)
         if discoveryPending {
             discoveryPending = false
@@ -498,6 +718,27 @@ final class AirbandController {
         }
 
         handleHIDBlocking()
+
+        if idlePauseMode == .micActivity && isEnabled {
+            if lastKnownExternalMicActive {
+                lastExternalMicActivityDate = Date()
+                pendingMicIdleRelease = false
+                if isIdlePaused {
+                    EventLog.shared.log("External mic activity detected; waking from Mic Idle")
+                    isIdlePaused = false
+                    idlePauseReason = "Idle"
+                }
+            } else if pendingMicIdleRelease,
+                      activeBtfoDeviceID != 0,
+                      let headset = selectedHeadset,
+                      !headset.isOutputRunning {
+                pendingMicIdleRelease = false
+                isIdlePaused = true
+                idlePauseReason = "Mic Idle"
+                disengage(reason: "audio paused after \(micIdleTimeoutMinutes)m without mic use")
+                return
+            }
+        }
 
         // Auto-enable when supported AirPods connect
         if autoEnableOnConnect && !isEnabled,
@@ -626,6 +867,11 @@ final class AirbandController {
 
     private func handleToggleChanged() {
         isIdlePaused = false
+        idlePauseReason = "Idle"
+        pendingMicIdleRelease = false
+        if isEnabled {
+            lastExternalMicActivityDate = Date()
+        }
         pendingDeviceID = 0
         pendingAudioPauseDeviceID = 0
         cancelAudioPauseRecheck()
@@ -904,7 +1150,7 @@ final class AirbandController {
         }
 
         if isIdlePaused {
-            state = .pausedForIdleOrLock(reason: "Idle")
+            state = .pausedForIdleOrLock(reason: idlePauseReason)
             return
         }
 
@@ -1004,7 +1250,10 @@ final class AirbandController {
                 Task { @MainActor in
                     guard let self else { return }
                     self.isScreenLocked = false
-                    self.isIdlePaused = false
+                    if self.idlePauseMode != .micActivity {
+                        self.isIdlePaused = false
+                        self.idlePauseReason = "Idle"
+                    }
                     self.refreshDevices()
                 }
             }
@@ -1023,31 +1272,111 @@ final class AirbandController {
     }
 
     private func checkUserIdle() {
-        guard isEnabled, idleTimeout != .never else {
+        if idlePauseMode == .micActivity && isEnabled {
+            let hw = hardware
+            let ownPID = getpid()
+            let userIdle = currentUserIdleSeconds()
+            discoveryQueue.async { [weak self] in
+                let micActive = hw.isExternalMicActive(excludingPID: ownPID)
+                Self.onMain {
+                    self?.evaluateIdleState(now: Date(), userIdleSeconds: userIdle, externalMicActive: micActive)
+                }
+            }
+            return
+        }
+        evaluateIdleState(now: Date(), userIdleSeconds: currentUserIdleSeconds(), externalMicActive: false)
+    }
+
+    func evaluateIdleState(
+        now: Date = Date(),
+        userIdleSeconds: TimeInterval? = nil,
+        externalMicActive: Bool? = nil
+    ) {
+        let idleSeconds = userIdleSeconds ?? currentUserIdleSeconds()
+        let micActive = externalMicActive ?? lastKnownExternalMicActive
+        lastKnownExternalMicActive = micActive
+
+        guard isEnabled, idlePauseMode != .off else {
+            pendingMicIdleRelease = false
             if isIdlePaused {
                 isIdlePaused = false
+                idlePauseReason = "Idle"
                 refreshDevices()
             }
             return
         }
 
-        let idleSeconds = currentUserIdleSeconds()
-        let limitSeconds = Double(idleTimeout.rawValue * 60)
+        switch idlePauseMode {
+        case .off:
+            return
 
-        if idleSeconds >= limitSeconds {
-            guard activeBtfoDeviceID != 0 else { return }
-            if deferReleaseWhilePlaying,
-               let headset = selectedHeadset,
-               headset.isOutputRunning {
-                EventLog.shared.log("Idle timeout reached, deferring Stereo HFP release while audio is playing")
+        case .userActivity:
+            guard idleTimeout != .never else {
+                if isIdlePaused {
+                    isIdlePaused = false
+                    idlePauseReason = "Idle"
+                    refreshDevices()
+                }
                 return
             }
+            let limitSeconds = Double(idleTimeout.rawValue * 60)
+            let hardCapSeconds = max(limitSeconds, Self.maxPlayingDeferralSeconds)
+
+            if idleSeconds >= limitSeconds {
+                guard activeBtfoDeviceID != 0 else { return }
+                if deferReleaseWhilePlaying,
+                   idleSeconds < hardCapSeconds,
+                   let headset = selectedHeadset,
+                   headset.isOutputRunning {
+                    EventLog.shared.log("Idle timeout reached, deferring Stereo HFP release while audio is playing")
+                    return
+                }
+                isIdlePaused = true
+                idlePauseReason = "Idle"
+                let reason = (deferReleaseWhilePlaying && idleSeconds >= hardCapSeconds && selectedHeadset?.isOutputRunning == true)
+                    ? "user idle \(Int(hardCapSeconds / 60)) min (audio deferral cap)"
+                    : "user idle \(idleTimeout.label)"
+                disengage(reason: reason)
+            } else if isIdlePaused && idleSeconds < 30.0 {
+                EventLog.shared.log("User activity resumed; re-engaging High Stereo HFP")
+                isIdlePaused = false
+                idlePauseReason = "Idle"
+                refreshDevices()
+            }
+
+        case .micActivity:
+            if micActive {
+                lastExternalMicActivityDate = now
+                pendingMicIdleRelease = false
+                if isIdlePaused {
+                    EventLog.shared.log("External mic activity resumed; re-engaging High Stereo HFP")
+                    isIdlePaused = false
+                    idlePauseReason = "Idle"
+                    refreshDevices()
+                }
+                return
+            }
+
+            let micIdleSeconds = now.timeIntervalSince(lastExternalMicActivityDate)
+            let micLimitSeconds = Double(max(1, micIdleTimeoutMinutes) * 60)
+            guard micIdleSeconds >= micLimitSeconds else { return }
+            guard activeBtfoDeviceID != 0 else { return }
+
+            if deferReleaseWhilePlaying,
+               idleSeconds < Self.maxPlayingDeferralSeconds,
+               let headset = selectedHeadset,
+               headset.isOutputRunning {
+                if !pendingMicIdleRelease {
+                    EventLog.shared.log("No mic activity for \(micIdleTimeoutMinutes)m; waiting for audio pause to release Stereo HFP")
+                }
+                pendingMicIdleRelease = true
+                return
+            }
+
+            pendingMicIdleRelease = false
             isIdlePaused = true
-            disengage(reason: "user idle \(idleTimeout.label)")
-        } else if isIdlePaused && idleSeconds < 30.0 {
-            EventLog.shared.log("User activity resumed; re-engaging High Stereo HFP")
-            isIdlePaused = false
-            refreshDevices()
+            idlePauseReason = "Mic Idle"
+            disengage(reason: "no mic activity for \(micIdleTimeoutMinutes)m")
         }
     }
 

@@ -13,6 +13,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     private let updater: Updater
     let statusItem: NSStatusItem
     let menu = NSMenu()
+    var onOpenOnboarding: (() -> Void)?
 
     // Created lazily while the menu is open and released once it closes so idle footprint stays minimal.
     private var headerView: MenuHeaderView?
@@ -277,7 +278,13 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        // 3. Instant Mic toggle (native checkmark item)
+        // 3. Mode preset (Balanced / Always Ready / Battery Saver + Idle Pause overrides)
+        let modeItem = NSMenuItem(title: L10n.text("Mode"), action: nil, keyEquivalent: "")
+        modeItem.subtitle = controller.activePresetLabel
+        modeItem.submenu = buildModeSubmenu()
+        menu.addItem(modeItem)
+
+        // 4. Instant Mic toggle (native checkmark item)
         let prewarmItem = NSMenuItem(
             title: L10n.text("Instant Mic (<100ms)"),
             action: #selector(togglePrewarmMic),
@@ -286,12 +293,6 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         prewarmItem.target = self
         menu.addItem(prewarmItem)
         prewarmMenuItem = prewarmItem
-
-        // 4. Idle Pause (native cascading submenu — opens smoothly on hover like Tailscale)
-        let idleItem = NSMenuItem(title: L10n.text("Idle Pause"), action: nil, keyEquivalent: "")
-        idleItem.subtitle = controller.idleTimeout.label
-        idleItem.submenu = buildIdlePauseSubmenu()
-        menu.addItem(idleItem)
 
         // 5. Options (native cascading submenu — opens smoothly on hover like Tailscale)
         let optionsItem = NSMenuItem(title: L10n.text("Options"), action: nil, keyEquivalent: "")
@@ -308,6 +309,42 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         syncLiveHeaderAndDeviceViews()
     }
 
+    private func buildModeSubmenu() -> NSMenu {
+        let sub = NSMenu()
+        let active = controller.activePreset
+        for preset in AirbandPreset.allCases {
+            let item = NSMenuItem(
+                title: preset.title,
+                action: #selector(selectPreset(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = preset.rawValue
+            item.subtitle = preset.menuSubtitle
+            item.state = (active == preset) ? .on : .off
+            sub.addItem(item)
+        }
+
+        sub.addItem(.separator())
+
+        let idleItem = NSMenuItem(title: L10n.text("Idle Pause"), action: nil, keyEquivalent: "")
+        idleItem.subtitle = idlePauseSummary
+        idleItem.submenu = buildIdlePauseSubmenu()
+        sub.addItem(idleItem)
+        return sub
+    }
+
+    private var idlePauseSummary: String {
+        switch controller.idlePauseMode {
+        case .off:
+            return L10n.text("Never")
+        case .userActivity:
+            return controller.idleTimeout.label
+        case .micActivity:
+            return L10n.text("15 min after mic")
+        }
+    }
+
     private func buildIdlePauseSubmenu() -> NSMenu {
         let sub = NSMenu()
         for option in IdleTimeoutOption.allCases {
@@ -318,10 +355,26 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             )
             item.target = self
             item.tag = option.rawValue
-            item.state = (controller.idleTimeout == option) ? .on : .off
+            let isSelected: Bool
+            if option == .never {
+                isSelected = controller.idlePauseMode == .off
+            } else {
+                isSelected = controller.idlePauseMode == .userActivity && controller.idleTimeout == option
+            }
+            item.state = isSelected ? .on : .off
             sub.addItem(item)
         }
-        if controller.idleTimeout != .never {
+
+        let micIdle = NSMenuItem(
+            title: L10n.text("15 min after mic"),
+            action: #selector(selectMicIdleMode),
+            keyEquivalent: ""
+        )
+        micIdle.target = self
+        micIdle.state = (controller.idlePauseMode == .micActivity) ? .on : .off
+        sub.addItem(micIdle)
+
+        if controller.idlePauseMode != .off {
             sub.addItem(.separator())
             let keepPlaying = NSMenuItem(
                 title: L10n.text("Keep Active While Playing"),
@@ -418,6 +471,14 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         sub.addItem(autoInstall)
 
         sub.addItem(.separator())
+
+        let setupGuide = NSMenuItem(
+            title: L10n.text("Setup Guide…"),
+            action: #selector(openSetupGuide),
+            keyEquivalent: ""
+        )
+        setupGuide.target = self
+        sub.addItem(setupGuide)
 
         let diagItem = NSMenuItem(title: L10n.text("Diagnostics"), action: nil, keyEquivalent: "")
         diagItem.submenu = buildDiagnosticsSubmenu()
@@ -615,7 +676,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         } else if device.isDegradedMono {
             parts.append(L10n.text("Mono"))
         } else if device.isInA2DP {
-            parts.append("A2DP")
+            parts.append(L10n.text("Normal Audio"))
         } else {
             parts.append(L10n.text("Standard"))
         }
@@ -761,10 +822,31 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         controller.prewarmMic.toggle()
     }
 
+    @objc private func selectPreset(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String,
+           let preset = AirbandPreset(rawValue: raw) {
+            controller.applyPreset(preset)
+        }
+    }
+
     @objc private func selectIdleTimeout(_ sender: NSMenuItem) {
         if let option = IdleTimeoutOption(rawValue: sender.tag) {
-            controller.idleTimeout = option
+            if option == .never {
+                controller.idlePauseMode = .off
+                controller.idleTimeout = .never
+            } else {
+                controller.idlePauseMode = .userActivity
+                controller.idleTimeout = option
+            }
         }
+    }
+
+    @objc private func selectMicIdleMode() {
+        controller.idlePauseMode = .micActivity
+    }
+
+    @objc private func openSetupGuide() {
+        onOpenOnboarding?()
     }
 
     @objc private func toggleDeferWhilePlaying() {
