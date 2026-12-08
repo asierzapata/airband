@@ -181,7 +181,39 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
 
         // BTAudioHALPlugin ignores btfo=1 while already in tsco ("HFPStereo HFP->HFP change format, ignore").
         if profile == BluetoothAudioProfile.sco.rawValue {
-            return .waitingForA2DP
+            // macOS only enters 48 kHz SCO when btfo=1 is already latched (for example after a
+            // brief case-in/case-out reconnect where Airband forgot the device without sending btfo=0).
+            if hardware.nominalSampleRate(outputID) >= 44_100.0 {
+                EventLog.shared.log(
+                    "Device \(outputID) is already in 48 kHz High Stereo SCO; adopting active session"
+                )
+                engagedOutputID = outputID
+                let held = holdInput && inputID != 0 ? keeper.startHolding(inputDeviceID: inputID) : false
+                return .engaged(keeperHolding: held, reachedSCO: true, outputWasBusy: false)
+            }
+
+            // A real external mic session (call, dictation) holds mono/low SCO: wait for it to finish.
+            if inputID != 0 && hardware.isRunningSomewhere(inputID) {
+                return .waitingForA2DP
+            }
+
+            // Idle low/mono SCO (e.g., orphaned btfo=1 after a disconnect blip): clear btfo=0 to
+            // drop back to A2DP before re-engaging cleanly. If an unseen mic client still holds
+            // SCO, BTAudioHALPlugin ignores btfo=0 and we fall back to waiting for A2DP.
+            EventLog.shared.log(
+                "Device \(outputID) is in idle SCO (\(Int(hardware.nominalSampleRate(outputID))) Hz); clearing btfo=0 before re-engaging"
+            )
+            _ = hardware.setBluetoothFormat(outputID, format: BluetoothAudioProperty.formatA2DP)
+            let returnedToA2DP = poll(interval: timing.a2dpPollInterval, timeout: timing.a2dpWaitTimeout) {
+                !self.isCurrent(generation)
+                    || !self.hardware.isAlive(outputID)
+                    || self.hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.a2dp.rawValue
+            }
+            guard isCurrent(generation) else { return .cancelled }
+            guard hardware.isAlive(outputID) else { return .failed(kAudioHardwareBadDeviceError) }
+            guard returnedToA2DP, hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.a2dp.rawValue else {
+                return .waitingForA2DP
+            }
         }
 
         // BTUnifiedAudioDevice::SetFormat only sets mSCOFormatUpgradeStereo (48 kHz High Stereo)

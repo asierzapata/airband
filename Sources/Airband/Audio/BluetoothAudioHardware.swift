@@ -246,37 +246,106 @@ protocol BluetoothAudioHardwareProviding: AnyObject, Sendable {
     func discoverBluetoothHeadsets() -> [BluetoothHeadsetDevice]
 }
 
+/// Manages a CoreAudio property listener registered via `AudioObjectAddPropertyListener`.
+/// Uses a C function pointer plus integer handle instead of `AudioObjectAddPropertyListenerBlock`
+/// because Swift re-bridges `AudioObjectPropertyListenerBlock` closures into distinct ObjC block
+/// pointers across add and remove calls, causing `AudioObjectRemovePropertyListenerBlock` to leak.
 final class CoreAudioListenerToken: @unchecked Sendable {
+    private final class Context: @unchecked Sendable {
+        let queue: DispatchQueue
+        let block: @Sendable () -> Void
+        private let lock = NSLock()
+        private var invalidated = false
+
+        init(queue: DispatchQueue, block: @escaping @Sendable () -> Void) {
+            self.queue = queue
+            self.block = block
+        }
+
+        var isInvalidated: Bool {
+            lock.withLock { invalidated }
+        }
+
+        func markInvalidated() {
+            lock.withLock { invalidated = true }
+        }
+    }
+
+    private static let registryLock = NSLock()
+    private static var nextTokenID: UInt = 1
+    private static var registry: [UInt: Context] = [:]
+
+    private static let trampoline: AudioObjectPropertyListenerProc = { _, _, _, clientData in
+        guard let clientData else { return noErr }
+        let id = UInt(bitPattern: clientData)
+        guard let context = registryLock.withLock({ registry[id] }) else {
+            return noErr
+        }
+        context.queue.async {
+            guard !context.isInvalidated else { return }
+            context.block()
+        }
+        return noErr
+    }
+
     private let objectID: AudioObjectID
     private var address: AudioObjectPropertyAddress
-    private let queue: DispatchQueue
-    private let listenerBlock: AudioObjectPropertyListenerBlock
+    private let tokenID: UInt
     private let lock = NSLock()
     private var invalidated = false
 
-    init(
+    static func register(
         objectID: AudioObjectID,
         address: AudioObjectPropertyAddress,
         queue: DispatchQueue,
-        listenerBlock: @escaping AudioObjectPropertyListenerBlock
+        block: @escaping @Sendable () -> Void
+    ) -> CoreAudioListenerToken? {
+        let context = Context(queue: queue, block: block)
+        let id: UInt = registryLock.withLock {
+            let assigned = nextTokenID
+            nextTokenID &+= 1
+            if nextTokenID == 0 { nextTokenID = 1 }
+            registry[assigned] = context
+            return assigned
+        }
+        guard let clientData = UnsafeMutableRawPointer(bitPattern: id) else {
+            registryLock.withLock { _ = registry.removeValue(forKey: id) }
+            return nil
+        }
+
+        var addr = address
+        let status = AudioObjectAddPropertyListener(objectID, &addr, Self.trampoline, clientData)
+        guard status == noErr else {
+            registryLock.withLock { _ = registry.removeValue(forKey: id) }
+            return nil
+        }
+        return CoreAudioListenerToken(objectID: objectID, address: address, tokenID: id)
+    }
+
+    private init(
+        objectID: AudioObjectID,
+        address: AudioObjectPropertyAddress,
+        tokenID: UInt
     ) {
         self.objectID = objectID
         self.address = address
-        self.queue = queue
-        self.listenerBlock = listenerBlock
+        self.tokenID = tokenID
     }
 
     func invalidate() {
-        lock.lock()
-        if invalidated {
-            lock.unlock()
-            return
+        let shouldRemove: Bool = lock.withLock {
+            if invalidated { return false }
+            invalidated = true
+            return true
         }
-        invalidated = true
-        lock.unlock()
+        guard shouldRemove else { return }
+
+        let removed = Self.registryLock.withLock { Self.registry.removeValue(forKey: tokenID) }
+        removed?.markInvalidated()
 
         var addr = address
-        _ = AudioObjectRemovePropertyListenerBlock(objectID, &addr, queue, listenerBlock)
+        let clientData = UnsafeMutableRawPointer(bitPattern: tokenID)
+        _ = AudioObjectRemovePropertyListener(objectID, &addr, Self.trampoline, clientData)
     }
 
     deinit {
@@ -623,17 +692,11 @@ final class CoreAudioBluetoothHardware: BluetoothAudioHardwareProviding, @unchec
         queue: DispatchQueue,
         block: @escaping @Sendable () -> Void
     ) -> CoreAudioListenerToken? {
-        var addr = address
-        let listenerBlock: AudioObjectPropertyListenerBlock = { _, _ in
-            block()
-        }
-        let status = AudioObjectAddPropertyListenerBlock(objectID, &addr, queue, listenerBlock)
-        guard status == noErr else { return nil }
-        return CoreAudioListenerToken(
+        CoreAudioListenerToken.register(
             objectID: objectID,
             address: address,
             queue: queue,
-            listenerBlock: listenerBlock
+            block: block
         )
     }
 

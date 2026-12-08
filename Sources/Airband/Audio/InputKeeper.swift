@@ -10,6 +10,7 @@ final class InputKeeper: @unchecked Sendable {
     private var heldDeviceID: AudioDeviceID = 0
     private var ioProcID: AudioDeviceIOProcID?
     private var aliveListener: CoreAudioListenerToken?
+    private var holdGeneration: UInt64 = 0
 
     var onDeviceDied: (@Sendable (AudioDeviceID) -> Void)?
 
@@ -62,6 +63,13 @@ final class InputKeeper: @unchecked Sendable {
             return false
         }
 
+        let generation: UInt64 = lock.withLock {
+            holdGeneration &+= 1
+            heldDeviceID = inputDeviceID
+            ioProcID = validProcID
+            return holdGeneration
+        }
+
         let aliveAddress = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceIsAlive,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -73,6 +81,7 @@ final class InputKeeper: @unchecked Sendable {
             queue: listenerQueue
         ) { [weak self] in
             guard let self else { return }
+            guard self.isCurrentlyHolding(deviceID: inputDeviceID, generation: generation) else { return }
             if !CoreAudioBluetoothHardware.shared.isAlive(inputDeviceID) {
                 EventLog.shared.log("InputKeeper: device \(inputDeviceID) died; releasing hold")
                 self.stopHolding()
@@ -80,11 +89,14 @@ final class InputKeeper: @unchecked Sendable {
             }
         }
 
-        lock.lock()
-        heldDeviceID = inputDeviceID
-        ioProcID = validProcID
-        aliveListener = token
-        lock.unlock()
+        let stillActive: Bool = lock.withLock {
+            guard holdGeneration == generation, heldDeviceID == inputDeviceID else { return false }
+            aliveListener = token
+            return true
+        }
+        if !stillActive {
+            token?.invalidate()
+        }
 
         EventLog.shared.log("InputKeeper: holding input device \(inputDeviceID) with zero-stream IOProc")
         return true
@@ -95,6 +107,7 @@ final class InputKeeper: @unchecked Sendable {
         let deviceID = heldDeviceID
         let procID = ioProcID
         let token = aliveListener
+        holdGeneration &+= 1
         heldDeviceID = 0
         ioProcID = nil
         aliveListener = nil
@@ -106,6 +119,12 @@ final class InputKeeper: @unchecked Sendable {
             _ = AudioDeviceStop(deviceID, procID)
             _ = AudioDeviceDestroyIOProcID(deviceID, procID)
             EventLog.shared.log("InputKeeper: released input device \(deviceID)")
+        }
+    }
+
+    private func isCurrentlyHolding(deviceID: AudioDeviceID, generation: UInt64) -> Bool {
+        lock.withLock {
+            heldDeviceID == deviceID && holdGeneration == generation && ioProcID != nil
         }
     }
 

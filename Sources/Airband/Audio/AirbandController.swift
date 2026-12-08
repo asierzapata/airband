@@ -403,6 +403,8 @@ final class AirbandController {
     private var releasesInFlight = 0
     /// Waiting for another app's mic session to end ('tsco' -> 'tacl') before btfo=1.
     private var pendingDeviceID: AudioDeviceID = 0
+    /// True once we observed external input IO running while parked on `pendingDeviceID`.
+    private var pendingSawActiveInput = false
     /// Waiting for output playback to stop before btfo=1.
     private var pendingAudioPauseDeviceID: AudioDeviceID = 0
     private var audioPauseRecheck: Task<Void, Never>?
@@ -730,6 +732,14 @@ final class AirbandController {
             isKeeperHolding = false
             engine.forget(outputID: goneID)
         }
+        if pendingDeviceID != 0 && !discovered.contains(where: { $0.outputDeviceID == pendingDeviceID }) {
+            pendingDeviceID = 0
+            pendingSawActiveInput = false
+        }
+        if pendingAudioPauseDeviceID != 0 && !discovered.contains(where: { $0.outputDeviceID == pendingAudioPauseDeviceID }) {
+            pendingAudioPauseDeviceID = 0
+            cancelAudioPauseRecheck()
+        }
 
         handleHIDBlocking()
 
@@ -772,11 +782,26 @@ final class AirbandController {
         }
         let outputID = headset.outputDeviceID
 
-        // Another app's mic session holds 'tsco'; btfo=1 waits until it drops back to A2DP ('tacl').
+        // Another app's mic session holds 'tsco'; btfo=1 waits until it drops back to A2DP ('tacl')
+        // or the external input stops running.
         if pendingDeviceID == outputID {
+            if headset.isInputRunning {
+                pendingSawActiveInput = true
+            }
             if headset.isInA2DP {
                 EventLog.shared.log("Mic went idle (returned to A2DP); applying pending btfo=1 on \(headset.name)")
                 pendingDeviceID = 0
+                pendingSawActiveInput = false
+                engage(headset: headset)
+            } else if headset.isHighStereo {
+                EventLog.shared.log("Device \(headset.name) entered 48 kHz High Stereo; adopting session")
+                pendingDeviceID = 0
+                pendingSawActiveInput = false
+                engage(headset: headset)
+            } else if pendingSawActiveInput && !headset.isInputRunning {
+                EventLog.shared.log("External mic stopped on \(headset.name); retrying High Stereo engage")
+                pendingDeviceID = 0
+                pendingSawActiveInput = false
                 engage(headset: headset)
             } else {
                 recomputeState()
@@ -896,6 +921,7 @@ final class AirbandController {
             lastExternalMicActivityDate = Date()
         }
         pendingDeviceID = 0
+        pendingSawActiveInput = false
         pendingAudioPauseDeviceID = 0
         cancelAudioPauseRecheck()
         if isEnabled {
@@ -964,6 +990,7 @@ final class AirbandController {
         }
 
         pendingDeviceID = 0
+        pendingSawActiveInput = false
         pendingAudioPauseDeviceID = 0
         cancelAudioPauseRecheck()
 
@@ -1036,6 +1063,7 @@ final class AirbandController {
             activeBtfoDeviceID = 0
             activeInputDeviceID = 0
             pendingDeviceID = outputID
+            pendingSawActiveInput = selectedHeadset?.outputDeviceID == outputID && selectedHeadset?.isInputRunning == true
             EventLog.shared.log("Device \(outputID) is already in SCO; waiting for A2DP before setting btfo=1")
             refreshDevices()
         case .failed(let status):
@@ -1051,6 +1079,7 @@ final class AirbandController {
     private func disengage(reason: String) {
         bumpGeneration()
         pendingDeviceID = 0
+        pendingSawActiveInput = false
         pendingAudioPauseDeviceID = 0
         cancelAudioPauseRecheck()
         keeperDeferredUntilSCO = false

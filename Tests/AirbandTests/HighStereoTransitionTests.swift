@@ -79,6 +79,19 @@ final class ScriptedHeadsetHardware: BluetoothAudioHardwareProviding, @unchecked
         lock.withLock { inputRunning = running }
     }
 
+    func setConnected(_ connected: Bool) {
+        lock.withLock { isConnected = connected }
+        fireListeners()
+    }
+
+    func setProfile(_ newProfile: BluetoothAudioProfile, sampleRate newRate: Double) {
+        lock.withLock {
+            profile = newProfile
+            sampleRate = newRate
+        }
+        fireListeners()
+    }
+
     func setInputPresent(_ present: Bool) {
         lock.withLock { inputPresent = present }
         fireListeners()
@@ -670,5 +683,82 @@ final class HighStereoTransitionTests: XCTestCase {
         XCTAssertEqual(hardware.btfoWrites, [1, 0])
         XCTAssertFalse(keeper.isHolding)
         XCTAssertFalse(events.contains { $0.contains("ignored") }, "\(events)")
+    }
+
+    func testCaseReconnectAdoptsAlreadyActiveHighStereoSCO() {
+        let controller = makeController()
+        controller.isEnabled = true
+        waitUntil("engaged") { controller.state == .activeHighStereo && controller.isKeeperHolding }
+        XCTAssertEqual(hardware.btfoWrites, [1])
+
+        // AirPods go into the case: device disappears while btfo=1 stays latched in BTAudioHALPlugin.
+        hardware.setConnected(false)
+        waitUntil("disconnected") { controller.state == .noSupportedDevice && !controller.isKeeperHolding }
+
+        // AirPods come back out still in 48 kHz SCO, with the input shim initially absent.
+        hardware.setInputPresent(false)
+        hardware.setInputRunning(false)
+        hardware.setConnected(true)
+        waitUntil("adopted High Stereo on reconnect") { controller.state == .activeHighStereo }
+        XCTAssertEqual(hardware.btfoWrites, [1])
+
+        // Once the input shim appears, InputKeeper starts automatically.
+        hardware.setInputPresent(true)
+        waitUntil("keeper resumed after reconnect") { controller.isKeeperHolding }
+        XCTAssertEqual(hardware.btfoWrites, [1])
+
+        // Disabling later still sends btfo=0 because the adopted session is tracked as engaged.
+        controller.isEnabled = false
+        waitUntil("released cleanly") { controller.state == .off }
+        XCTAssertEqual(hardware.btfoWrites, [1, 0])
+    }
+
+    func testOrphanedIdleLowSCOClearsBtfoAndRecoversHighStereo() {
+        hardware.setProfile(.sco, sampleRate: 24_000)
+        hardware.setInputRunning(false)
+        let controller = makeController()
+
+        controller.isEnabled = true
+        waitUntil("cleared idle SCO and engaged High Stereo", timeout: 5) {
+            controller.state == .activeHighStereo && controller.isKeeperHolding
+        }
+        XCTAssertEqual(hardware.btfoWrites, [0, 1])
+        XCTAssertEqual(hardware.currentSampleRate, 48_000)
+    }
+
+    func testExternalMicInLowSCOWaitsForA2DP() {
+        hardware.setProfile(.sco, sampleRate: 16_000)
+        hardware.setInputRunning(true)
+        let controller = makeController()
+
+        controller.isEnabled = true
+        waitUntil("waits for active external mic session") { controller.state == .pendingMicReset }
+        XCTAssertEqual(hardware.btfoWrites, [])
+
+        // External call finishes and macOS drops back to A2DP.
+        hardware.setInputRunning(false)
+        hardware.setProfile(.a2dp, sampleRate: 48_000)
+        waitUntil("engages High Stereo after call ends") {
+            controller.state == .activeHighStereo && controller.isKeeperHolding
+        }
+        XCTAssertEqual(hardware.btfoWrites, [1])
+    }
+
+    func testExternalMicEndingWithLatchedSCORetriesAndRecovers() {
+        hardware.setProfile(.sco, sampleRate: 16_000)
+        hardware.setInputRunning(true)
+        let controller = makeController()
+
+        controller.isEnabled = true
+        waitUntil("waits for active external mic session") { controller.state == .pendingMicReset }
+        XCTAssertEqual(hardware.btfoWrites, [])
+
+        // External call ends, but BTAudioHALPlugin stays in 16 kHz SCO because btfo=1 was latched.
+        hardware.setInputRunning(false)
+        hardware.fireListeners()
+        waitUntil("recovers High Stereo once external mic stops", timeout: 5) {
+            controller.state == .activeHighStereo && controller.isKeeperHolding
+        }
+        XCTAssertEqual(hardware.btfoWrites, [0, 1])
     }
 }
